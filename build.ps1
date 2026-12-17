@@ -24,17 +24,24 @@ if (!(Test-Path -LiteralPath $cscPath)) { $cscPath = Join-Path $env:WINDIR 'Micr
 $dllPath = Join-Path $outputPath ($AssemblyName + '.dll')
 $pdbPath = Join-Path $outputPath ($AssemblyName + '.pdb')
 if (Test-Path -LiteralPath $pdbPath) { Remove-Item -LiteralPath $pdbPath }
-$compileArgs = @('/nologo','/target:library','/langversion:5','/nostdlib+','/noconfig','/optimize+',('/out:' + $dllPath))
+$compileArgs = @('/nologo','/target:library','/langversion:5','/nostdlib+','/noconfig','/unsafe+','/optimize+',('/out:' + $dllPath))
 if ($DebugSymbols) { $compileArgs += '/debug:full' } else { $compileArgs += '/debug-' }
 $compileArgs += $references | ForEach-Object { '/r:' + $_ }
 $compileArgs += Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot 'src') -Recurse -Filter '*.cs' | ForEach-Object FullName
 & $cscPath @compileArgs
 if ($LASTEXITCODE -ne 0) { throw 'Plugin compilation failed. No game files changed.' }
 Write-Host "Built bin\$AssemblyName.dll"
+$nativeScript = Join-Path $PSScriptRoot 'native\build_native.ps1'
+$nativeDll = Join-Path $outputPath 'SkirtGuardNative.dll'
+if ($AssemblyName -eq 'KK_SkirtGuard' -and (Test-Path -LiteralPath $nativeScript)) {
+    try { & $nativeScript -OutName 'SkirtGuardNative.dll' }
+    catch { Write-Warning "Native AVX2 accelerator build skipped ($($_.Exception.Message)); plugin will use C# fallback." }
+}
 if ($Install) {
     $installPath = Join-Path $GameRoot 'BepInEx\plugins\KK_SkirtGuard'
     New-Item -ItemType Directory -Force -Path $installPath | Out-Null
     Copy-Item -LiteralPath $dllPath -Destination $installPath -Force
     if (Test-Path -LiteralPath $pdbPath) { Copy-Item -LiteralPath $pdbPath -Destination $installPath -Force }
+    if (Test-Path -LiteralPath $nativeDll) { Copy-Item -LiteralPath $nativeDll -Destination $installPath -Force }
     Write-Host "Installed to $installPath. A running game needs a restart."
 }

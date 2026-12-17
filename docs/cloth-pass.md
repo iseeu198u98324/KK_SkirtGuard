@@ -14,6 +14,8 @@ The bone solver only has a few bones to move, so the cloth between two chains co
 
 Last frame's move fades out instead of stopping at once (**Drop speed**).
 
+When `SkirtGuardNative.dll` sits beside `KK_SkirtGuard.dll` on an x64 CPU with AVX2, the cloth pass runs in that native library across a bounded worker pool; otherwise it runs the matching C# implementation.
+
 ## Safety
 
 - Bones, particles and the original mesh are never changed, so the pass cannot make the skirt jiggle and nothing of it is saved.

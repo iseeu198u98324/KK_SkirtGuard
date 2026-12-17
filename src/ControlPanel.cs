@@ -9,29 +9,66 @@ namespace SkirtGuard
     {
         public bool Visible;
         Rect window = new Rect(40, 60, 400, 720);
-        bool dragging;
-        Vector2 dragOffset;
+        int heldButtons;
         Material lines;
         static readonly string[] Explain = {
             "Everyday use. No jiggle when sitting. Lowest cost.",
             "Also keeps the skirt out of the legs in fast, high and upside-down moves. Upside down the skirt falls over the body. Costs a little more."
         };
 
+        public void Toggle()
+        {
+            Visible = !Visible;
+            ClearPointer();
+        }
+        public void ClearPointer()
+        {
+            heldButtons = 0;
+            Theme.ResetSliderId();
+        }
+        static Vector2 MouseGui() { return new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y); }
+        public bool CapturesMouse(bool cameraDragging)
+        {
+            if (!Visible) return false;
+            if (heldButtons != 0) return true;
+            if (cameraDragging) return false;
+            return window.Contains(MouseGui());
+        }
+        void ClampWindow()
+        {
+            float keep = Theme.S(70);
+            window.x = Mathf.Clamp(window.x, keep - window.width, Screen.width - keep);
+            window.y = Mathf.Clamp(window.y, 0, Screen.height - keep);
+        }
+        static bool AnyMouseDownOrScroll()
+        {
+            return Input.GetMouseButtonDown(0) || Input.GetMouseButtonDown(1) || Input.GetMouseButtonDown(2)
+                || Input.mouseScrollDelta.sqrMagnitude > 0f || Input.GetAxisRaw("Mouse ScrollWheel") != 0f;
+        }
         public void Draw()
         {
-            if (!Visible) return;
+            if (!Visible) { if (heldButtons != 0) ClearPointer(); return; }
             Theme.Scale = Mathf.Clamp(Tuning.PanelScale.Value, .7f, 2f) * Mathf.Min(1f, Screen.height / 900f);
+            window.width = Theme.S(400); window.height = Theme.S(Tuning.StopClipping.Value ? 720 : 400);
+            ClampWindow();
+            Event e = Event.current;
+            if (e.type == EventType.MouseDown && e.button >= 0 && e.button <= 2 && window.Contains(e.mousePosition))
+                heldButtons |= 1 << e.button;
+            else if (e.rawType == EventType.MouseUp && e.button >= 0 && e.button <= 2)
+            {
+                heldButtons &= ~(1 << e.button);
+                if (e.button == 0) Theme.ReleaseSlider();
+            }
             GUISkin previous = GUI.skin;
             GUI.skin = Theme.Skin;
             try
             {
-                window.width = Theme.S(400); window.height = Theme.S(Tuning.StopClipping.Value ? 720 : 400);
-                float keep = Theme.S(70);
-                window.x = Mathf.Clamp(window.x, keep - window.width, Screen.width - keep);
-                window.y = Mathf.Clamp(window.y, 0, Screen.height - keep);
                 window = GUI.Window(0x534B47, window, Contents, GUIContent.none, GUIStyle.none);
             }
             finally { GUI.skin = previous; }
+            ClampWindow();
+            if (Visible && (heldButtons != 0 || (window.Contains(MouseGui()) && AnyMouseDownOrScroll())))
+                Input.ResetInputAxes();
         }
 
         void Contents(int id)
@@ -42,7 +79,7 @@ namespace SkirtGuard
             GUILayout.BeginHorizontal();
             GUILayout.Label("SkirtGuard", Theme.Title);
             GUILayout.FlexibleSpace();
-            if (GUILayout.Button("Close", Theme.Tab, GUILayout.Width(Theme.S(64)))) Visible = false;
+            if (GUILayout.Button("Close", Theme.Tab, GUILayout.Width(Theme.S(64)))) { Visible = false; ClearPointer(); }
             GUILayout.EndHorizontal();
             GUILayout.Space(Theme.S(10));
 
@@ -85,21 +122,11 @@ namespace SkirtGuard
                 foreach (GuardController c in Coordinator.Controllers) if (c != null) c.RecoverSkirts();
             GUILayout.Label("Ctrl+P to show or hide", Theme.Small);
             GUILayout.EndArea();
-            Drag();
+            GUI.DragWindow(new Rect(0, 0, window.width, window.height));
         }
 
         // Writing a config entry saves the file, so only write a real change.
         static void Set<T>(BepInEx.Configuration.ConfigEntry<T> entry, T value) { if (!entry.Value.Equals(value)) entry.Value = value; }
-
-        // Manual drag: a press on any part of the card no control took moves it.
-        void Drag()
-        {
-            Event e = Event.current;
-            Vector2 mouse = new Vector2(Input.mousePosition.x, Screen.height - Input.mousePosition.y);
-            if (e.type == EventType.MouseDown && e.button == 0) { dragging = true; dragOffset = mouse - new Vector2(window.x, window.y); e.Use(); }
-            if (dragging && !Input.GetMouseButton(0)) dragging = false;
-            if (dragging) { window.x = mouse.x - dragOffset.x; window.y = mouse.y - dragOffset.y; }
-        }
 
         // Debug drawing of the body capsules, from the config file's Show colliders.
         public void DrawColliders()

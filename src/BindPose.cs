@@ -1,5 +1,8 @@
 using System.Collections.Generic;
 using UnityEngine;
+#if COM3D2
+using ChaControl = TBody;
+#endif
 
 namespace SkirtGuard
 {
@@ -11,6 +14,16 @@ namespace SkirtGuard
             foreach (BoneAdapter b in bones)
                 foreach (SkinnedMeshRenderer r in b.Owner.GetComponentsInChildren<SkinnedMeshRenderer>(true)) Add(r);
             foreach (SkinnedMeshRenderer r in cc.GetComponentsInChildren<SkinnedMeshRenderer>(true)) Add(r);
+#if COM3D2
+            // The drawn body has its own copy of the skeleton; the colliders hang on the real one.
+            SkinnedMeshRenderer body = BodyColliders.Renderer(cc);
+            if (body != null)
+                foreach (Transform copy in body.bones)
+                {
+                    Transform real = copy == null ? null : cc.GetBone(copy.name);
+                    if (real != null && !matrices.ContainsKey(real) && matrices.ContainsKey(copy)) matrices.Add(real, matrices[copy]);
+                }
+#endif
         }
         void Add(SkinnedMeshRenderer renderer)
         {

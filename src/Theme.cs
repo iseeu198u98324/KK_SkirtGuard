@@ -26,6 +26,7 @@ namespace SkirtGuard
         static readonly Dictionary<string, Texture2D> textures = new Dictionary<string, Texture2D>();
         static GUISkin skin;
         static float builtScale = -1;
+        static int activeSliderId;
 
         static Color Hex(int rgb) { return new Color(((rgb >> 16) & 0xFF) / 255f, ((rgb >> 8) & 0xFF) / 255f, (rgb & 0xFF) / 255f, 1f); }
 
@@ -124,8 +125,8 @@ namespace SkirtGuard
             // Nine-sliced, so the corners stay their own size however tall the card is.
             CardStyle = new GUIStyle(GUIStyle.none) { normal = { background = Rounded(96, 96, 28, Card, CardEdge) }, border = new RectOffset(30, 30, 30, 30) };
             skin.label = Label; skin.button = Button; skin.textField = Field;
-            skin.horizontalSlider = new GUIStyle(GUI.skin.horizontalSlider) { normal = { background = Rounded(64, 12, 6, Track, Track) }, fixedHeight = Mathf.RoundToInt(S(12)), border = new RectOffset(6, 6, 6, 6) };
-            skin.horizontalSliderThumb = new GUIStyle(GUI.skin.horizontalSliderThumb) { normal = { background = Circle(32, Knob) }, hover = { background = Circle(32, Accent) }, active = { background = Circle(32, Accent) }, fixedWidth = Mathf.RoundToInt(S(20)), fixedHeight = Mathf.RoundToInt(S(20)) };
+            skin.horizontalSlider = new GUIStyle(GUI.skin.horizontalSlider) { normal = { background = Rounded(64, 12, 6, Track, Track) }, fixedHeight = Mathf.RoundToInt(S(12)), border = new RectOffset(6, 6, 6, 6), padding = new RectOffset(0, 0, 0, 0), overflow = new RectOffset(0, 0, 0, 0) };
+            skin.horizontalSliderThumb = new GUIStyle(GUI.skin.horizontalSliderThumb) { normal = { background = Circle(32, Knob) }, hover = { background = Circle(32, Accent) }, active = { background = Circle(32, Accent) }, fixedWidth = Mathf.RoundToInt(S(20)), fixedHeight = Mathf.RoundToInt(S(20)), padding = new RectOffset(0, 0, 0, 0), overflow = new RectOffset(0, 0, 0, 0) };
             skin.verticalScrollbar = new GUIStyle(GUI.skin.verticalScrollbar) { normal = { background = Solid(Inset) }, fixedWidth = Mathf.RoundToInt(S(8)) };
             skin.verticalScrollbarThumb = new GUIStyle(GUI.skin.verticalScrollbarThumb) { normal = { background = Rounded(16, 32, 7, KnobOff, KnobOff) }, fixedWidth = Mathf.RoundToInt(S(8)) };
             skin.verticalScrollbarUpButton = GUIStyle.none; skin.verticalScrollbarDownButton = GUIStyle.none;
@@ -148,6 +149,12 @@ namespace SkirtGuard
             if (hit) { Event.current.Use(); return !value; }
             return value;
         }
+        public static void ReleaseSlider()
+        {
+            if (activeSliderId != 0 && GUIUtility.hotControl == activeSliderId) GUIUtility.hotControl = 0;
+            activeSliderId = 0;
+        }
+        public static void ResetSliderId() { activeSliderId = 0; }
         public static float Slider(float value, float min, float max, string label, string shown, string help)
         {
             GUILayout.BeginHorizontal();
@@ -155,7 +162,42 @@ namespace SkirtGuard
             GUILayout.FlexibleSpace();
             GUILayout.Label(shown, Value, GUILayout.Width(S(90)));
             GUILayout.EndHorizontal();
-            float v = GUILayout.HorizontalSlider(value, min, max);
+            float rowH = S(24), knob = S(20), trackH = S(10);
+            Rect r = GUILayoutUtility.GetRect(S(100), rowH, GUILayout.ExpandWidth(true));
+            int id = GUIUtility.GetControlID(FocusType.Passive, r);
+            Event e = Event.current;
+            float usable = Mathf.Max(1f, r.width - knob);
+            float left = r.x + knob * 0.5f;
+            float v = Mathf.Clamp(value, min, max);
+            if (e.type == EventType.MouseDown && e.button == 0 && r.Contains(e.mousePosition))
+            {
+                GUIUtility.hotControl = id;
+                activeSliderId = id;
+                v = min + Mathf.Clamp01((e.mousePosition.x - left) / usable) * (max - min);
+                e.Use();
+            }
+            else if (e.type == EventType.MouseDrag && GUIUtility.hotControl == id)
+            {
+                v = min + Mathf.Clamp01((e.mousePosition.x - left) / usable) * (max - min);
+                e.Use();
+            }
+            else if (e.rawType == EventType.MouseUp && GUIUtility.hotControl == id)
+            {
+                GUIUtility.hotControl = 0;
+                if (activeSliderId == id) activeSliderId = 0;
+                if (e.type == EventType.MouseUp) e.Use();
+            }
+            if (e.type == EventType.Repaint)
+            {
+                float t = max > min ? Mathf.Clamp01((v - min) / (max - min)) : 0f;
+                float ty = r.y + (rowH - trackH) * 0.5f;
+                GUI.DrawTexture(new Rect(r.x, ty, r.width, trackH), Rounded(64, 12, 6, Track, Track));
+                float fillW = knob * 0.5f + t * usable;
+                if (fillW > trackH)
+                    GUI.DrawTexture(new Rect(r.x, ty, fillW, trackH), Rounded(64, 12, 6, TrackOn, TrackOn));
+                bool hot = GUIUtility.hotControl == id || r.Contains(e.mousePosition);
+                GUI.DrawTexture(new Rect(left + t * usable - knob * 0.5f, r.y + (rowH - knob) * 0.5f, knob, knob), Circle(32, hot ? Accent : Knob));
+            }
             if (!string.IsNullOrEmpty(help)) GUILayout.Label(help, Help);
             return v;
         }

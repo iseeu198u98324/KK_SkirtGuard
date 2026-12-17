@@ -17,10 +17,18 @@ if (Test-Path -LiteralPath $stagePath) { Remove-Item -LiteralPath $stagePath -Re
 $pluginPath = Join-Path $stagePath 'BepInEx\plugins\KK_SkirtGuard'
 New-Item -ItemType Directory -Force -Path $pluginPath | Out-Null
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'bin\KK_SkirtGuard.dll') -Destination $pluginPath
+$nativeDll = Join-Path $PSScriptRoot 'bin\SkirtGuardNative.dll'
+$hasNative = Test-Path -LiteralPath $nativeDll
+if ($hasNative) { Copy-Item -LiteralPath $nativeDll -Destination $pluginPath }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md'),(Join-Path $PSScriptRoot 'LICENSE') -Destination $stagePath
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'docs') -Destination $stagePath -Recurse
 $hash = (Get-FileHash -LiteralPath (Join-Path $pluginPath 'KK_SkirtGuard.dll') -Algorithm SHA256).Hash
-Set-Content -LiteralPath (Join-Path $stagePath 'SHA256.txt') -Value ($hash + '  BepInEx/plugins/KK_SkirtGuard/KK_SkirtGuard.dll')
+$hashLines = @($hash + '  BepInEx/plugins/KK_SkirtGuard/KK_SkirtGuard.dll')
+if ($hasNative) {
+    $nativeHash = (Get-FileHash -LiteralPath (Join-Path $pluginPath 'SkirtGuardNative.dll') -Algorithm SHA256).Hash
+    $hashLines += ($nativeHash + '  BepInEx/plugins/KK_SkirtGuard/SkirtGuardNative.dll')
+}
+Set-Content -LiteralPath (Join-Path $stagePath 'SHA256.txt') -Value $hashLines
 $zipPath = Join-Path $distPath ('KK_SkirtGuard-' + $version + '.zip')
 # Written by hand because Compress-Archive in Windows PowerShell stores backslashes, which other unzip tools misread.
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem

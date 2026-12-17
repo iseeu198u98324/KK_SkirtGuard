@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using UnityEngine;
 using SkirtGuard.Core;
+#if COM3D2
+using ChaControl = TBody;
+#endif
 
 namespace SkirtGuard
 {

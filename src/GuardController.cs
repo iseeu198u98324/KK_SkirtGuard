@@ -48,6 +48,7 @@ namespace SkirtGuard
         int fingerprint;
         int profileSlot = -1;
         Vector3 boundScale;
+        Transform selfTransform;
         Studio.OCIChar studioCharacter;
         bool wasFk;
         public int GarmentCount { get { return Garments.Count; } }
@@ -100,39 +101,61 @@ namespace SkirtGuard
 
         internal void Tick()
         {
+            List<Garment> parallelGarments = null;
+            PrepareGarments(parallelGarments, Time.deltaTime);
+            if (Cloth != null || (ProtectionEnabled && !Dirty && Time.deltaTime > 0f))
+            {
+                if (PrepareCloth(Time.deltaTime))
+                {
+                    Cloth.ComputeFrame();
+                    Cloth.ApplyFrame();
+                }
+            }
+        }
+        bool tickFk, tickEnabled;
+        internal void PrepareGarments(List<Garment> parallelOut, float deltaTime)
+        {
+            tickEnabled = false;
             if (ChaControl == null) return;
             EnsureCoordinate();
-            bool fk=StudioFk;
-            if(fk!=wasFk) { Release();Dirty=true;wasFk=fk; }
+            bool fk = tickFk = StudioFk;
+            if (fk != wasFk) { Release(); Dirty = true; wasFk = fk; }
             if (Time.unscaledTime >= nextScan)
             {
                 nextScan = Time.unscaledTime + 1;
                 int current = ScanCandidates();
                 if (current != fingerprint) { fingerprint = current; Dirty = true; clothFailed = false; }
             }
-            Vector3 scale = transform.lossyScale;
+            if (selfTransform == null) selfTransform = transform;
+            Vector3 scale = selfTransform.lossyScale;
             if ((scale - boundScale).sqrMagnitude > 0.0001f) Dirty = true;
             if (Dirty) { Rebuild(); boundScale = scale; }
-            if (!ProtectionEnabled) { DropCloth(); return; }
-            if (Time.deltaTime <= 0) return;
+            bool enabled = Plugin.Instance != null && Plugin.EnabledSetting.Value && Profile.Enabled && !fk && isActiveAndEnabled;
+            tickEnabled = enabled;
+            if (!enabled) { DropCloth(); return; }
+            if (deltaTime <= 0f) return;
             float margin = SafeValue(Profile.Margin, Plugin.MarginSetting.Value, 0, 0.05f);
             float strength = SafeValue(Profile.Strength, Plugin.StrengthSetting.Value, 0.1f, 1);
-            foreach (Garment garment in Garments)
+            int frame = Time.frameCount;
+            for (int i = 0; i < Garments.Count; i++)
             {
+                Garment garment = Garments[i];
                 if (!garment.Valid) { Dirty = true; continue; }
-                garment.Step(margin, strength);
+                if (garment.PrepareStep(margin, strength, deltaTime, true, frame))
+                {
+                    if (parallelOut != null) parallelOut.Add(garment);
+                    else { garment.ComputeStep(); garment.ApplyStep(); }
+                }
             }
-            DrawCloth(fk);
         }
         // Pushes the drawn cloth itself out of the drawn body, after every bone has moved. It moves no bone, so it also
         // covers a skirt the solver must leave alone because two sets of bones drive it (a jacket over a cheerleader skirt).
         internal ClothPass Cloth;
-        void DrawCloth(bool fk)
+        internal bool PrepareClothBody(float deltaTime)
         {
-            if (Dirty) return;
-            if (!Tuning.Active.ClothPass || !Tuning.StopClipping.Value || fk || clothFailed) { DropCloth(); return; }
-            // The outfit changed under it: look for the new one now, not at the next one-second scan.
-            if (Cloth != null && Cloth.Stale) { DropCloth(); nextScan = 0; return; }
+            if (ChaControl == null || Dirty || !tickEnabled || deltaTime <= 0f) return false;
+            if (!Tuning.Active.ClothPass || !Tuning.StopClipping.Value || tickFk || clothFailed) { DropCloth(); return false; }
+            if (Cloth != null && Cloth.Stale) { DropCloth(); nextScan = 0; return false; }
             try
             {
                 if (Cloth == null)
@@ -140,19 +163,29 @@ namespace SkirtGuard
                     List<Transform> roots = new List<Transform>();
                     foreach (Candidate c in Candidates)
                     {
-                        if (c.Component == null || c.Root == null) { nextScan = 0; return; }
+                        if (c.Component == null || c.Root == null) { nextScan = 0; return false; }
                         if (c.Component.isActiveAndEnabled && Selected(c)) roots.Add(c.Root);
                     }
                     Cloth = new ClothPass(ChaControl, roots);
                 }
-                Cloth.Run();
+                return Cloth.PrepareBody(deltaTime);
             }
             catch (Exception e)
             {
-                // An outfit this pass cannot read: give it its own mesh back and leave the bone solver running.
-                DropCloth(); clothFailed = true;
-                Plugin.Log.LogWarning("Stop clipping does not work with this outfit and is off until it changes. The rest of SkirtGuard keeps running. " + e);
+                HandleClothError(e);
+                return false;
             }
+        }
+        internal bool PrepareCloth(float deltaTime)
+        {
+            if (!PrepareClothBody(deltaTime)) return false;
+            Cloth.ComputeBody();
+            return Cloth.PrepareCloths();
+        }
+        internal void HandleClothError(Exception e)
+        {
+            DropCloth(); clothFailed = true;
+            Plugin.Log.LogWarning("Stop clipping does not work with this outfit and is off until it changes. The rest of SkirtGuard keeps running. " + e);
         }
         // Until the outfit changes or the skirt is rescanned.
         bool clothFailed;
@@ -189,11 +222,15 @@ namespace SkirtGuard
             }
             return hash;
         }
+        readonly List<DynamicBone> scanDb = new List<DynamicBone>();
+        readonly List<DynamicBone_Ver01> scanDb1 = new List<DynamicBone_Ver01>();
         void Collect(GameObject owner, string ownerKey)
         {
             if (owner == null) return;
-            foreach (DynamicBone b in owner.GetComponentsInChildren<DynamicBone>(true)) AddCandidate(b, b.m_Root, owner, ownerKey);
-            foreach (DynamicBone_Ver01 b in owner.GetComponentsInChildren<DynamicBone_Ver01>(true)) AddCandidate(b, b.m_Root, owner, ownerKey);
+            scanDb.Clear(); owner.GetComponentsInChildren<DynamicBone>(true, scanDb);
+            for (int i = 0; i < scanDb.Count; i++) AddCandidate(scanDb[i], scanDb[i].m_Root, owner, ownerKey);
+            scanDb1.Clear(); owner.GetComponentsInChildren<DynamicBone_Ver01>(true, scanDb1);
+            for (int i = 0; i < scanDb1.Count; i++) AddCandidate(scanDb1[i], scanDb1[i].m_Root, owner, ownerKey);
         }
         void AddCandidate(Behaviour component, Transform root, GameObject owner, string ownerKey)
         {

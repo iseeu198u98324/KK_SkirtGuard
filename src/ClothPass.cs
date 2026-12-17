@@ -1,6 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using UnityEngine;
+#if COM3D2
+using ChaControl = TBody;
+#endif
 
 namespace SkirtGuard
 {
@@ -16,27 +20,46 @@ namespace SkirtGuard
     // cannot make the skirt jiggle.
     internal sealed class ClothPass : IDisposable
     {
-        const float Cell = .025f, Reach = .05f;
+        const float Cell = .025f, InvCell = 1f / Cell, CellSq = Cell * Cell, Reach = .05f;
+        const int PushChunkSize = 128;
+        const int MidChunkSize = 192;
+        const int SmoothChunkSize = 128;
+        const int SkinChunkSize = 256;
         float gapSkin = .004f, fade = .12f; int spread = 10; bool cover = true, fast;
 
-        // One garment renderer. Vertices split only by UV or normal are one point.
-        sealed class Cloth
+        // Grouped edge/triangle sampling primitive in exact Middles() order.
+        // Type: 1 = edge (0.5), 2 = edge (0.5, 0.75, 0.25), 3 = tri (1/3), 4 = tri (1/3, .6/.2/.2, .2/.6/.2, .2/.2/.6).
+        struct MidHit
         {
+            public int A, B, D, Hit;
+            public float U, V, W, InvNorm, By;
+            public bool IsTri;
+        }
+
+        // One garment renderer. Vertices split only by UV or normal are one point.
+        internal sealed class Cloth
+        {
+            public ClothPass Owner;
             public SkinnedMeshRenderer Renderer;
+            public GameObject RendererGo;
             public Mesh Original, Copy;
             public Vector3[] Rest, Output;
             public Transform[] Bones;
             public Matrix4x4[] Bind; public float[] Skin;
+            public int[] UsedBones;          // only bone indices referenced with weight > 0
             public int[] PointOf;            // vertex -> point
             public int Count;                // points
             public int[] B;                  // 4 bones a point
             public float[] W;                // 4 weights a point
+            public byte[] WCount;            // number of non-zero weights (1..4)
             public float[] Rx, Ry, Rz;       // rest
             public float[] Ox, Oy, Oz;       // outward from the garment's centre, in bind space
             public float[] Gap;              // extra clearance that keeps layers apart
             public int[] Start, Near;        // neighbours
+            public float[] InvDeg;           // precomputed 0.6f / degree for Smooth
             public float[] M;                // 9 a point: the blended skin matrix, without its translation
             public float[] Px, Py, Pz;       // skinned
+            public float[] Wx, Wy, Wz;       // Px + Dx cached after Push for PushMiddles
             public float[] Dx, Dy, Dz, Tx, Ty, Tz;
             public float[] Nx, Ny, Nz, Need; // how far each point must move, and which way
             public bool Moved;
@@ -45,24 +68,60 @@ namespace SkirtGuard
             public bool[] Held;              // the spreading must keep Need along N
             public int[] Wrap;               // 1 + the limb a point is being carried round, or 0
             public float[] Sx, Sy, Sz, High; // the side each point belongs on, and its height over the skin
-            public int[] Mid; public float[] Part; // samples between the points: 3 points and 3 weights each, the longer the edge the more of them
+            // Grouped primitive arrays for PushMiddles (exact order preserved).
+            public int PrimCount;
+            public int[] PrimA, PrimB, PrimC;
+            public byte[] PrimType;
+            public bool[] PrimLastHit;
+            // Exact round-to-round skip tracking.
+            public float[] LastPushX, LastPushY, LastPushZ;
+            public bool[] LastHit;
+            public float[] LastMidX, LastMidY, LastMidZ;
+            public bool[] PtChanged;
+            public int[] MidTouchStamp;
+            public int CurTouchStamp;
+            // Per-frame batch execution state.
+            public bool Active, RoundActive, AnyMoved, NeedUpload;
+            public int RoundHits;
+            // Native AVX2 state (IntPtr.Zero when using C# fallback).
+            public IntPtr NativeHandle;
+            public Matrix4x4[] WorldUsed;
+            public int[] WorldIdx;
+            public GCHandle PinWorld, PinWorldIdx, PinOutput;
         }
         sealed class Limb
         {
             public int Bone; public bool Hip; public Transform A, B;
             public float[] Radius = new float[8]; public float Largest;
-            public Vector3 Pa, Axis; public float LengthSq; public Matrix4x4 Skin;
+            public Vector3 Pa, Axis; public float LengthSq, InvLengthSq;
+            public float Pax, Pay, Paz, Ax, Ay, Az;
+            public float S00, S01, S02, S10, S11, S12, S20, S21, S22;
+            public Matrix4x4 Skin;
         }
 
-        readonly List<Cloth> cloths = new List<Cloth>();
+        internal readonly List<Cloth> cloths = new List<Cloth>();
         readonly List<Limb> limbs = new List<Limb>();
         // Body points of the hips and legs.
         SkinnedMeshRenderer body; Mesh bodyMesh; Transform[] bodyBones; Matrix4x4[] bodyBind, bodySkin; bool[] bodyUsed;
+        int[] bodyUsedIndices = new int[0];
         int bodyCount, pelvis = -1;
-        int[] bb; float[] bodyFlat, bw, bx, by, bz, bnx, bny, bnz, wx, wy, wz, wnx, wny, wnz;
+        int[] bb; byte[] bodyWCount; float[] bodyFlat, bw, bx, by, bz, bnx, bny, bnz, wx, wy, wz, wnx, wny, wnz;
+        float hip00, hip01, hip02, hip10, hip11, hip12, hip20, hip21, hip22;
+        internal float frameMargin, frameKeep, frameMost, frameInsideThreshSq;
+        long frameStartTicks;
+        bool bodyPrepared, bodySkinnedOnMain, clothsPrepared;
         // A grid over the body points, rebuilt every frame.
-        int[] cellStart = new int[0], cellItems = new int[0], cellOf = new int[0];
-        float minX, minY, minZ; int gx, gy, gz;
+        int[] cellStart = new int[0], cellOf = new int[0];
+        // Grid-sorted interleaved body points: [x, y, z, nx, ny, nz] * bodyCount for sequential L1 cache reads in Skin().
+        float[] gridPts = new float[0];
+        float minX, minY, minZ, maxX, maxY, maxZ; int gx, gy, gz;
+        // Native AVX2 body state (IntPtr.Zero when using C# fallback).
+        internal IntPtr NativeBodyHandle { get { return nativeBody; } }
+        internal bool BodySkinnedOnMain { get { return bodySkinnedOnMain; } }
+        IntPtr nativeBody;
+        Matrix4x4[] bodyWorldUsed = new Matrix4x4[0];
+        int[] bodyWorldIdx = new int[0];
+        SgLimbInput[] nativeLimbs = new SgLimbInput[0];
         // What the last frame did, for the panel and the tests.
         public int Under, Left; public float Deepest, DeepestLeft;
         public double Ms;
@@ -72,8 +131,13 @@ namespace SkirtGuard
 
         public ClothPass(ChaControl cc, List<Transform> roots)
         {
+#if COM3D2
+            SkinnedMeshRenderer drawn = BodyColliders.Renderer(cc); maid = cc;
+            if (drawn != null && drawn.sharedMesh != null && drawn.sharedMesh.isReadable) body = drawn;
+#else
             foreach (SkinnedMeshRenderer r in cc.GetComponentsInChildren<SkinnedMeshRenderer>(true))
                 if (r.name == "o_body_a" && r.sharedMesh != null && r.sharedMesh.isReadable) { body = r; break; }
+#endif
             if (body == null) return;
             bodyMesh = body.sharedMesh; BindBody();
             HashSet<Transform> skirt = new HashSet<Transform>();
@@ -88,15 +152,49 @@ namespace SkirtGuard
             }
         }
 
+#if COM3D2
+        readonly TBody maid;
+        static bool IsLeg(string n) { return Rig.Leg(n); }
+        static int SideOf(string n) { return Rig.Side(n); }
+        static int PartOf(string n) { return Rig.Part(n); }
+        static bool Same(Vector3[] a, Vector3[] b)
+        {
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++) if ((a[i] - b[i]).sqrMagnitude > 1e-10f) return false;
+            return true;
+        }
+        Vector3[] bodyRest;
+        public bool Uses(Mesh mesh)
+        {
+            if (mesh == bodyMesh) return true;
+            foreach (Cloth c in cloths) if (c.Original == mesh) return true;
+            return false;
+        }
+        public bool Edited()
+        {
+            if (body != null && bodyRest != null && !Same(bodyMesh.vertices, bodyRest)) return true;
+            foreach (Cloth c in cloths)
+            {
+                if (c.Original == null) return true;
+                if (!Same(c.Original.vertices, c.Rest)) return true;
+                for (int i = 0; i < c.Original.subMeshCount; i++) c.Copy.SetTriangles(c.Original.GetTriangles(i), i);
+            }
+            return false;
+        }
+#else
         static bool IsLeg(string n)
         {
             return n.Contains("thigh") || n.Contains("leg0") || n.Contains("siri") || n.Contains("waist") || n.Contains("hips") || n.Contains("kosi") || n.Contains("kokan");
         }
+#endif
 
         void BindBody()
         {
             Mesh mesh = body.sharedMesh; bodyBones = body.bones; bodyBind = mesh.bindposes; bodySkin = new Matrix4x4[bodyBind.Length]; bodyFlat = new float[bodyBind.Length * 12]; bodyUsed = new bool[bodyBind.Length];
             Vector3[] v = mesh.vertices, n = mesh.normals; BoneWeight[] w = mesh.boneWeights;
+#if COM3D2
+            bodyRest = v;
+#endif
             bool[] leg = new bool[bodyBind.Length];
             Dictionary<string, int> index = new Dictionary<string, int>();
             for (int i = 0; i < leg.Length && i < bodyBones.Length; i++)
@@ -113,27 +211,56 @@ namespace SkirtGuard
                 seen.Add(cell, keep.Count); keep.Add(i); normal.Add(n[i]);
             }
             bodyCount = keep.Count;
-            bb = new int[bodyCount * 4]; bw = new float[bodyCount * 4];
+            bb = new int[bodyCount * 4]; bw = new float[bodyCount * 4]; bodyWCount = new byte[bodyCount];
             bx = new float[bodyCount]; by = new float[bodyCount]; bz = new float[bodyCount]; bnx = new float[bodyCount]; bny = new float[bodyCount]; bnz = new float[bodyCount];
             wx = new float[bodyCount]; wy = new float[bodyCount]; wz = new float[bodyCount]; wnx = new float[bodyCount]; wny = new float[bodyCount]; wnz = new float[bodyCount];
-            cellOf = new int[bodyCount]; cellItems = new int[bodyCount];
+            cellOf = new int[bodyCount]; gridPts = new float[bodyCount * 6];
             for (int k = 0; k < bodyCount; k++)
             {
                 int i = keep[k]; Vector3 nn = normal[k].normalized;
                 bx[k] = v[i].x; by[k] = v[i].y; bz[k] = v[i].z; bnx[k] = nn.x; bny[k] = nn.y; bnz[k] = nn.z;
-                Weights(w[i], bb, bw, k);
-                for (int j = 0; j < 4; j++) if (bw[k * 4 + j] > 0) bodyUsed[bb[k * 4 + j]] = true;
+                Weights(w[i], bb, bw, bodyWCount, k);
+                for (int j = 0; j < bodyWCount[k]; j++) bodyUsed[bb[k * 4 + j]] = true;
             }
+#if COM3D2
+            foreach (string name in new[] { "Bip01 Pelvis_SCL_", "Bip01 Pelvis", "Bip01" }) if (pelvis < 0 && index.ContainsKey(name)) pelvis = index[name];
+#else
             foreach (string name in new[] { "cf_s_waist02", "cf_s_waist01", "cf_j_waist02", "cf_j_hips" }) if (pelvis < 0 && index.ContainsKey(name)) pelvis = index[name];
+#endif
             if (pelvis < 0) pelvis = bb[0];
             bodyUsed[pelvis] = true;
             foreach (string side in new[] { "L", "R" })
             {
+#if COM3D2
+                string b = "Bip01 " + side;
+                AddLimb(index, new[] { b + " Thigh_SCL_", "momotwist_" + side, b + " Thigh" }, true, b + " Thigh", b + " Calf");
+                AddLimb(index, new[] { b + " Calf_SCL_", b + " Calf" }, false, b + " Calf", b + " Foot");
+#else
                 AddLimb(index, new[] { "cf_s_thigh02_", "cf_s_thigh01_", "cf_s_thigh03_" }, side, "cf_j_thigh00_", "cf_j_leg01_");
                 AddLimb(index, new[] { "cf_s_leg01_", "cf_s_leg02_" }, side, "cf_j_leg01_", "cf_j_leg03_");
+#endif
+            }
+            List<int> usedList = new List<int>();
+            for (int i = 0; i < bodyUsed.Length && i < bodyBones.Length; i++) if (bodyUsed[i] && bodyBones[i] != null) usedList.Add(i);
+            bodyUsedIndices = usedList.ToArray();
+            if (NativeAccel.Available && bodyCount > 0)
+            {
+                bodyWorldUsed = new Matrix4x4[bodyUsedIndices.Length];
+                bodyWorldIdx = new int[bodyUsedIndices.Length];
+                nativeLimbs = new SgLimbInput[limbs.Count];
+                nativeBody = NativeAccel.BodyCreate(bodyBind, pelvis, bodyCount, bb, bw, bodyWCount, bx, by, bz, bnx, bny, bnz, limbs.Count);
             }
         }
 
+#if COM3D2
+        void AddLimb(Dictionary<string, int> index, string[] skins, bool hip, string from, string to)
+        {
+            Limb limb = new Limb { Bone = -1, Hip = hip, A = maid.GetBone(from), B = maid.GetBone(to) };
+            foreach (string s in skins) if (limb.Bone < 0 && index.ContainsKey(s)) limb.Bone = index[s];
+            if (limb.Bone < 0 || limb.A == null || limb.B == null) return;
+            bodyUsed[limb.Bone] = true; limbs.Add(limb);
+        }
+#else
         void AddLimb(Dictionary<string, int> index, string[] skins, string side, string from, string to)
         {
             Limb limb = new Limb { Bone = -1, Hip = from.Contains("thigh") };
@@ -143,27 +270,34 @@ namespace SkirtGuard
             if (limb.Bone < 0 || limb.A == null || limb.B == null) return;
             bodyUsed[limb.Bone] = true; limbs.Add(limb);
         }
+#endif
 
-        static void Weights(BoneWeight w, int[] b, float[] f, int k)
+        static void Weights(BoneWeight w, int[] b, float[] f, byte[] wCount, int k)
         {
-            k *= 4;
-            b[k] = w.boneIndex0; b[k + 1] = w.boneIndex1; b[k + 2] = w.boneIndex2; b[k + 3] = w.boneIndex3;
-            float sum = w.weight0 + w.weight1 + w.weight2 + w.weight3; if (sum < 1e-6f) sum = 1;
-            f[k] = w.weight0 / sum; f[k + 1] = w.weight1 / sum; f[k + 2] = w.weight2 / sum; f[k + 3] = w.weight3 / sum;
+            int o = k * 4;
+            float sum = w.weight0 + w.weight1 + w.weight2 + w.weight3; if (sum < 1e-6f) sum = 1f;
+            float inv = 1f / sum;
+            int n = 0;
+            if (w.weight0 > 0f) { b[o + n] = w.boneIndex0; f[o + n] = w.weight0 * inv; n++; }
+            if (w.weight1 > 0f) { b[o + n] = w.boneIndex1; f[o + n] = w.weight1 * inv; n++; }
+            if (w.weight2 > 0f) { b[o + n] = w.boneIndex2; f[o + n] = w.weight2 * inv; n++; }
+            if (w.weight3 > 0f) { b[o + n] = w.boneIndex3; f[o + n] = w.weight3 * inv; n++; }
+            if (n == 0) { b[o] = w.boneIndex0; f[o] = 0f; n = 1; }
+            for (int j = n; j < 4; j++) { b[o + j] = 0; f[o + j] = 0f; }
+            wCount[k] = (byte)n;
         }
 
         void BindCloth(SkinnedMeshRenderer r, HashSet<Transform> skirt)
         {
             Mesh mesh = r.sharedMesh; Vector3[] v = mesh.vertices; BoneWeight[] w = mesh.boneWeights;
             if (w.Length != v.Length || v.Length == 0) return;
-            Cloth c = new Cloth { Renderer = r, Original = mesh, Rest = v, Output = (Vector3[])v.Clone(), Bones = r.bones, Bind = mesh.bindposes, PointOf = new int[v.Length] };
+            Cloth c = new Cloth { Owner = this, Renderer = r, RendererGo = r.gameObject, Original = mesh, Rest = v, Output = (Vector3[])v.Clone(), Bones = r.bones, Bind = mesh.bindposes, PointOf = new int[v.Length] };
             c.Skin = new float[c.Bind.Length * 12];
             bool[] own = new bool[c.Bind.Length];
             for (int i = 0; i < own.Length && i < c.Bones.Length; i++) own[i] = c.Bones[i] != null && skirt.Contains(c.Bones[i]);
             Dictionary<Vector3, int> seen = new Dictionary<Vector3, int>(); List<int> first = new List<int>();
             for (int i = 0; i < v.Length; i++)
             {
-                // The part that hangs on the skirt bones. The bodice of a dress is not skirt.
                 float s = (own[w[i].boneIndex0] ? w[i].weight0 : 0) + (own[w[i].boneIndex1] ? w[i].weight1 : 0) + (own[w[i].boneIndex2] ? w[i].weight2 : 0) + (own[w[i].boneIndex3] ? w[i].weight3 : 0);
                 if (s < .02f) { c.PointOf[i] = -1; continue; }
                 int at;
@@ -172,37 +306,72 @@ namespace SkirtGuard
             }
             int n = c.Count = first.Count;
             if (n < 12) return;
-            c.B = new int[n * 4]; c.W = new float[n * 4]; c.M = new float[n * 9];
+            c.B = new int[n * 4]; c.W = new float[n * 4]; c.WCount = new byte[n]; c.M = new float[n * 9];
             c.Rx = new float[n]; c.Ry = new float[n]; c.Rz = new float[n]; c.Ox = new float[n]; c.Oy = new float[n]; c.Oz = new float[n];
-            c.Px = new float[n]; c.Py = new float[n]; c.Pz = new float[n]; c.Dx = new float[n]; c.Dy = new float[n]; c.Dz = new float[n];
-            c.Tx = new float[n]; c.Ty = new float[n]; c.Tz = new float[n]; c.Nx = new float[n]; c.Ny = new float[n]; c.Nz = new float[n]; c.Need = new float[n]; c.Gap = new float[n];
+            c.Px = new float[n]; c.Py = new float[n]; c.Pz = new float[n]; c.Wx = new float[n]; c.Wy = new float[n]; c.Wz = new float[n];
+            c.Dx = new float[n]; c.Dy = new float[n]; c.Dz = new float[n]; c.Tx = new float[n]; c.Ty = new float[n]; c.Tz = new float[n];
+            c.Nx = new float[n]; c.Ny = new float[n]; c.Nz = new float[n]; c.Need = new float[n]; c.Gap = new float[n];
             c.Hx = new float[n]; c.Hy = new float[n]; c.Hz = new float[n]; c.Sx = new float[n]; c.Sy = new float[n]; c.Sz = new float[n]; c.High = new float[n]; c.Wrap = new int[n]; c.Held = new bool[n]; c.Round = new bool[n];
-            // Bind space is the character standing: the garment hangs round the Y axis.
+            c.LastPushX = new float[n]; c.LastPushY = new float[n]; c.LastPushZ = new float[n]; c.LastHit = new bool[n];
+            c.LastMidX = new float[n]; c.LastMidY = new float[n]; c.LastMidZ = new float[n]; c.PtChanged = new bool[n]; c.MidTouchStamp = new int[n];
+#if COM3D2
+            float cz = 0; for (int k = 0; k < n; k++) cz += v[first[k]].y; cz /= n;
+#else
             float cz = 0; for (int k = 0; k < n; k++) cz += v[first[k]].z; cz /= n;
+#endif
+            bool[] usedBone = new bool[c.Bind.Length];
             for (int k = 0; k < n; k++)
             {
+#if COM3D2
+                Vector3 p = v[first[k]], o = new Vector3(p.x, p.y - cz, 0).normalized;
+#else
                 Vector3 p = v[first[k]], o = new Vector3(p.x, 0, p.z - cz).normalized;
-                c.Rx[k] = p.x; c.Ry[k] = p.y; c.Rz[k] = p.z; c.Ox[k] = o.x; c.Oy[k] = o.y; c.Oz[k] = o.z; Weights(w[first[k]], c.B, c.W, k);
+#endif
+                c.Rx[k] = p.x; c.Ry[k] = p.y; c.Rz[k] = p.z; c.Ox[k] = o.x; c.Oy[k] = o.y; c.Oz[k] = o.z;
+                Weights(w[first[k]], c.B, c.W, c.WCount, k);
+                for (int j = 0; j < c.WCount[k]; j++) { int bi = c.B[k * 4 + j]; if (bi >= 0 && bi < usedBone.Length) usedBone[bi] = true; }
             }
+            List<int> usedBones = new List<int>();
+            for (int i = 0; i < usedBone.Length && i < c.Bones.Length; i++) if (usedBone[i] && c.Bones[i] != null) usedBones.Add(i);
+            c.UsedBones = usedBones.ToArray();
             Layers(c, cz); int[] tri = mesh.triangles; Neighbours(c, tri); Middles(c, tri);
             c.Copy = UnityEngine.Object.Instantiate(mesh); c.Copy.name = mesh.name + " (SkirtGuard)"; c.Copy.MarkDynamic();
+            if (nativeBody != IntPtr.Zero)
+            {
+                IntPtr ch = NativeAccel.ClothCreate(nativeBody, c.Bind, c.Count, c.B, c.W, c.WCount,
+                    c.Rx, c.Ry, c.Rz, c.Ox, c.Oy, c.Oz, c.Gap, c.Start, c.Near, c.InvDeg,
+                    c.PrimCount, c.PrimA, c.PrimB, c.PrimC, c.PrimType, c.PointOf, c.Rest);
+                if (ch != IntPtr.Zero)
+                {
+                    c.NativeHandle = ch;
+                    int uc = c.UsedBones.Length > 0 ? c.UsedBones.Length : 1;
+                    c.WorldUsed = new Matrix4x4[uc];
+                    c.WorldIdx = new int[uc];
+                    c.PinWorld = GCHandle.Alloc(c.WorldUsed, GCHandleType.Pinned);
+                    c.PinWorldIdx = GCHandle.Alloc(c.WorldIdx, GCHandleType.Pinned);
+                    c.PinOutput = GCHandle.Alloc(c.Output, GCHandleType.Pinned);
+                }
+            }
             r.sharedMesh = c.Copy; cloths.Add(c); Source[c.Copy] = mesh;
         }
 
-        // Cloth that hangs outside other cloth keeps a little of that distance when both are pushed onto the same skin.
         static void Layers(Cloth c, float cz)
         {
             Dictionary<long, float> inner = new Dictionary<long, float>(); long[] key = new long[c.Count]; float[] radius = new float[c.Count];
             for (int i = 0; i < c.Count; i++)
             {
+#if COM3D2
+                float x = c.Rx[i], z = c.Ry[i] - cz; radius[i] = Mathf.Sqrt(x * x + z * z);
+                key[i] = ((long)Mathf.FloorToInt((Mathf.Atan2(x, z) + Mathf.PI) * 8f) << 32) | (uint)(Mathf.FloorToInt(c.Rz[i] / .03f) + 100000);
+#else
                 float x = c.Rx[i], z = c.Rz[i] - cz; radius[i] = Mathf.Sqrt(x * x + z * z);
                 key[i] = ((long)Mathf.FloorToInt((Mathf.Atan2(x, z) + Mathf.PI) * 8f) << 32) | (uint)(Mathf.FloorToInt(c.Ry[i] / .03f) + 100000);
+#endif
                 float r; if (!inner.TryGetValue(key[i], out r) || radius[i] < r) inner[key[i]] = radius[i];
             }
             for (int i = 0; i < c.Count; i++) c.Gap[i] = Mathf.Min(.006f, (radius[i] - inner[key[i]]) * .25f);
         }
 
-        // Edges of the mesh, plus the closest points of other layers so an underskirt and the skirt over it move together.
         static void Neighbours(Cloth c, int[] tri)
         {
             List<int>[] near = new List<int>[c.Count];
@@ -236,18 +405,20 @@ namespace SkirtGuard
                 }
                 if (best >= 0) { near[i].Add(best); if (!near[best].Contains(i)) near[best].Add(i); }
             }
-            c.Start = new int[c.Count + 1]; int total = 0;
-            for (int i = 0; i < c.Count; i++) { c.Start[i] = total; total += near[i].Count; }
+            c.Start = new int[c.Count + 1]; c.InvDeg = new float[c.Count]; int total = 0;
+            for (int i = 0; i < c.Count; i++) { c.Start[i] = total; int deg = near[i].Count; c.InvDeg[i] = deg > 0 ? .6f / deg : 0f; total += deg; }
             c.Start[c.Count] = total; c.Near = new int[total];
             for (int i = 0; i < c.Count; i++) near[i].CopyTo(c.Near, c.Start[i]);
         }
 
-        // A long edge between two points outside a round thigh still cuts through it.
-        delegate void AddSample(int a, int b, int d, float u, float v, float w);
+        // Group edge and triangle interior samples per primitive in exact original order so High/far
+        // rejection is evaluated once per edge/triangle instead of 3-4 times per frame.
         static void Middles(Cloth c, int[] tri)
         {
-            const float Long = .012f, Longer = .022f; HashSet<long> seen = new HashSet<long>(); List<int> mid = new List<int>(); List<float> part = new List<float>();
-            AddSample add = delegate(int a, int b, int d, float u, float v, float w) { mid.Add(a); mid.Add(b); mid.Add(d); part.Add(u); part.Add(v); part.Add(w); };
+            const float Long = .012f, Longer = .022f;
+            HashSet<long> seen = new HashSet<long>();
+            List<int> pa = new List<int>(), pb = new List<int>(), pc = new List<int>();
+            List<byte> pt = new List<byte>();
             for (int t = 0; t + 2 < tri.Length; t += 3)
             {
                 float longest = 0; int p = c.PointOf[tri[t]], q = c.PointOf[tri[t + 1]], r = c.PointOf[tri[t + 2]];
@@ -257,22 +428,21 @@ namespace SkirtGuard
                     int a = e == 0 ? p : e == 1 ? q : r, b = e == 0 ? q : e == 1 ? r : p;
                     float x = c.Rx[a] - c.Rx[b], y = c.Ry[a] - c.Ry[b], z = c.Rz[a] - c.Rz[b], l = Mathf.Sqrt(x * x + y * y + z * z); longest = Mathf.Max(longest, l);
                     if (l < Long || !seen.Add(((long)Math.Min(a, b) << 32) | (uint)Math.Max(a, b))) continue;
-                    add(a, b, a, .5f, .5f, 0); if (l > Longer) { add(a, b, a, .75f, .25f, 0); add(a, b, a, .25f, .75f, 0); }
+                    pa.Add(a); pb.Add(b); pc.Add(a); pt.Add((byte)(l > Longer ? 2 : 1));
                 }
-                if (longest > Long) add(p, q, r, 1f / 3, 1f / 3, 1f / 3);
-                if (longest > Longer) { add(p, q, r, .6f, .2f, .2f); add(p, q, r, .2f, .6f, .2f); add(p, q, r, .2f, .2f, .6f); }
+                if (longest > Long) { pa.Add(p); pb.Add(q); pc.Add(r); pt.Add((byte)(longest > Longer ? 4 : 3)); }
             }
-            c.Part = part.ToArray();
-            c.Mid = mid.ToArray();
+            c.PrimCount = pt.Count;
+            c.PrimA = pa.ToArray(); c.PrimB = pb.ToArray(); c.PrimC = pc.ToArray(); c.PrimType = pt.ToArray();
+            c.PrimLastHit = new bool[c.PrimCount];
         }
 
-        // Something else gave the renderer another mesh (an outfit edit, another plugin): bind again.
         public bool Stale
         {
             get
             {
                 if (body == null) return bodyCount > 0;
-                if (body.sharedMesh != bodyMesh) return true; // another body was put on
+                if (body.sharedMesh != bodyMesh) return true;
                 foreach (Cloth c in cloths) if (c.Renderer == null || c.Renderer.sharedMesh != c.Copy) return true;
                 return false;
             }
@@ -280,172 +450,916 @@ namespace SkirtGuard
 
         public void Run()
         {
-            if (!Ready) return;
-            float margin = gapSkin = Tuning.SkinGap.Value * .001f; spread = Tuning.Softness.Value * 2; fade = .6f / Tuning.DropSpeed.Value; cover = Tuning.CoverLegs.Value; fast = Tuning.FastMode.Value;
-            long from = System.Diagnostics.Stopwatch.GetTimestamp();
-            SkinBody();
-            Under = Left = 0; Deepest = DeepestLeft = 0;
-            foreach (Cloth c in cloths)
-            {
-                if (c.Renderer == null || !c.Renderer.enabled || !c.Renderer.gameObject.activeInHierarchy) continue;
-                SkinCloth(c);
-                bool any = Carry(c, (float)Math.Exp(-Math.Min(.1f, Time.deltaTime) / fade), Math.Min(.1f, Time.deltaTime) * .5f);
-                // Out of the skin, spread, and out again: the spreading can put a point back under.
-                for (int round = 0; round < 3; round++)
-                {
-                    int hits = Push(c, margin, round == 0); if (!fast) hits += PushMiddles(c, margin);
-                    if (hits == 0) break;
-                    any = true;
-                    if (round < 2) Smooth(c, round == 0 ? spread : Math.Min(3, spread));
-                }
-                Write(c, any);
-            }
-            Ms += ((System.Diagnostics.Stopwatch.GetTimestamp() - from) * 1000.0 / System.Diagnostics.Stopwatch.Frequency - Ms) * .05;
+            if (!PrepareBody(Time.deltaTime)) return;
+            ComputeBody();
+            if (!PrepareCloths()) return;
+            ComputeFrame();
+            ApplyFrame();
         }
 
-        // Start from last frame's move, fading: cloth glides back instead of dropping. The fade is slower than the skin
-        // search is deep, so a point never falls far enough into a leg to come out on another side.
-        bool Carry(Cloth c, float keep, float most)
+        // Main thread (called in Phase 1 alongside PrepareGarments): read body bone matrices & limbs.
+        public bool PrepareBody(float deltaTime)
+        {
+            bodyPrepared = false; clothsPrepared = false;
+            if (!Ready) return false;
+            frameMargin = gapSkin = Tuning.SkinGap.Value * .001f; spread = Tuning.Softness.Value * 2; fade = .6f / Tuning.DropSpeed.Value; cover = Tuning.CoverLegs.Value; fast = Tuning.FastMode.Value;
+            float dt = deltaTime < .1f ? deltaTime : .1f;
+            frameKeep = (float)Math.Exp(-dt / fade);
+            frameMost = dt * .5f;
+            float thresh = frameKeep < 0.999999f ? frameMost / (1f - frameKeep) : 1e9f;
+            frameInsideThreshSq = thresh * thresh;
+            frameStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+
+            int[] used = bodyUsedIndices;
+            if (nativeBody != IntPtr.Zero)
+            {
+                int actual = 0;
+                for (int u = 0; u < used.Length; u++)
+                {
+                    int i = used[u];
+                    Transform tb = bodyBones[i];
+                    if (tb == null) continue;
+                    bodyWorldIdx[actual] = i;
+                    bodyWorldUsed[actual] = tb.localToWorldMatrix;
+                    actual++;
+                }
+                bool natNeedMeasure = false;
+                int lc = limbs.Count;
+                for (int l = 0; l < lc; l++)
+                {
+                    Limb limb = limbs[l];
+                    Vector3 pa = limb.A.position, axis = limb.B.position - pa;
+                    limb.Pa = pa; limb.Axis = axis;
+                    float lsq = axis.sqrMagnitude; if (lsq < 1e-8f) lsq = 1e-8f;
+                    limb.LengthSq = lsq; limb.InvLengthSq = 1f / lsq;
+                    if (limb.Largest <= 0f) natNeedMeasure = true;
+                }
+                if (natNeedMeasure)
+                {
+                    for (int u = 0; u < actual; u++)
+                    {
+                        int i = bodyWorldIdx[u];
+                        Matrix4x4 m = bodyWorldUsed[u] * bodyBind[i];
+                        bodySkin[i] = m;
+                        Flat(m, bodyFlat, i);
+                    }
+                    SkinBodyMath();
+                    for (int l = 0; l < lc; l++) if (limbs[l].Largest <= 0f) Measure(limbs[l]);
+                }
+                if (nativeLimbs.Length != lc) nativeLimbs = new SgLimbInput[lc];
+                for (int l = 0; l < lc; l++)
+                {
+                    Limb limb = limbs[l];
+                    float[] rad = limb.Radius;
+                    SgLimbInput li;
+                    li.Bone = limb.Bone; li.Hip = limb.Hip ? 1 : 0;
+                    li.Pax = limb.Pa.x; li.Pay = limb.Pa.y; li.Paz = limb.Pa.z;
+                    li.Ax = limb.Axis.x; li.Ay = limb.Axis.y; li.Az = limb.Axis.z;
+                    li.InvLenSq = limb.InvLengthSq;
+                    li.R0 = rad[0]; li.R1 = rad[1]; li.R2 = rad[2]; li.R3 = rad[3];
+                    li.R4 = rad[4]; li.R5 = rad[5]; li.R6 = rad[6]; li.R7 = rad[7];
+                    nativeLimbs[l] = li;
+                }
+                NativeAccel.BodyPrepare(nativeBody, actual, bodyWorldIdx, bodyWorldUsed, lc, nativeLimbs,
+                    gapSkin, frameMargin, frameKeep, frameMost, frameInsideThreshSq, spread, cover, fast);
+                if (natNeedMeasure)
+                {
+                    NativeAccel.BodyCompute(nativeBody);
+                    bodySkinnedOnMain = true;
+                }
+                else bodySkinnedOnMain = false;
+                bodyPrepared = true;
+                return true;
+            }
+            for (int u = 0; u < used.Length; u++)
+            {
+                int i = used[u];
+                Transform tb = bodyBones[i];
+                if (tb == null) continue;
+                Matrix4x4 m = tb.localToWorldMatrix * bodyBind[i];
+                bodySkin[i] = m;
+                Flat(m, bodyFlat, i);
+            }
+            Matrix4x4 hm = bodySkin[pelvis];
+            hip00 = hm.m00; hip01 = hm.m01; hip02 = hm.m02;
+            hip10 = hm.m10; hip11 = hm.m11; hip12 = hm.m12;
+            hip20 = hm.m20; hip21 = hm.m21; hip22 = hm.m22;
+
+            bool needMeasure = false;
+            for (int l = 0; l < limbs.Count; l++)
+            {
+                Limb limb = limbs[l];
+                Vector3 pa = limb.A.position, axis = limb.B.position - pa;
+                limb.Pa = pa; limb.Axis = axis;
+                limb.Pax = pa.x; limb.Pay = pa.y; limb.Paz = pa.z;
+                limb.Ax = axis.x; limb.Ay = axis.y; limb.Az = axis.z;
+                float lsq = axis.sqrMagnitude; if (lsq < 1e-8f) lsq = 1e-8f;
+                limb.LengthSq = lsq; limb.InvLengthSq = 1f / lsq;
+                Matrix4x4 lm = bodySkin[limb.Bone];
+                limb.Skin = lm;
+                limb.S00 = lm.m00; limb.S01 = lm.m01; limb.S02 = lm.m02;
+                limb.S10 = lm.m10; limb.S11 = lm.m11; limb.S12 = lm.m12;
+                limb.S20 = lm.m20; limb.S21 = lm.m21; limb.S22 = lm.m22;
+                if (limb.Largest <= 0f) needMeasure = true;
+            }
+            if (needMeasure)
+            {
+                SkinBodyMath();
+                for (int l = 0; l < limbs.Count; l++) if (limbs[l].Largest <= 0f) Measure(limbs[l]);
+                bodySkinnedOnMain = true;
+            }
+            else bodySkinnedOnMain = false;
+            bodyPrepared = true;
+            return true;
+        }
+
+        // Worker thread safe (overlapped with Garment.ComputeStep in Phase 2).
+        public void ComputeBody()
+        {
+            if (bodyPrepared && !bodySkinnedOnMain)
+            {
+                if (nativeBody != IntPtr.Zero) NativeAccel.BodyCompute(nativeBody);
+                else SkinBodyMath();
+            }
+        }
+
+        // Main thread (called in Phase 4 AFTER Garment.ApplyStep): read only used cloth bone matrices.
+        public bool PrepareCloths()
+        {
+            clothsPrepared = false;
+            if (!bodyPrepared) return false;
+            bool anyCloth = false;
+            for (int ci = 0; ci < cloths.Count; ci++)
+            {
+                Cloth c = cloths[ci];
+                c.NeedUpload = false;
+                c.Active = c.Renderer != null && c.Renderer.enabled && c.RendererGo != null && c.RendererGo.activeInHierarchy;
+                if (!c.Active) continue;
+                anyCloth = true;
+                int[] cUsed = c.UsedBones;
+                Transform[] cBones = c.Bones;
+                if (c.NativeHandle != IntPtr.Zero)
+                {
+                    int actual = 0;
+                    int[] wIdx = c.WorldIdx;
+                    Matrix4x4[] wMats = c.WorldUsed;
+                    for (int u = 0; u < cUsed.Length; u++)
+                    {
+                        int i = cUsed[u];
+                        Transform tb = cBones[i];
+                        if (tb == null) continue;
+                        wIdx[actual] = i;
+                        wMats[actual] = tb.localToWorldMatrix;
+                        actual++;
+                    }
+                    NativeAccel.ClothPrepare(c.NativeHandle, actual, c.PinWorldIdx.AddrOfPinnedObject(), c.PinWorld.AddrOfPinnedObject(), c.PinOutput.AddrOfPinnedObject());
+                    continue;
+                }
+                Matrix4x4[] cBind = c.Bind;
+                float[] cSkin = c.Skin;
+                for (int u = 0; u < cUsed.Length; u++)
+                {
+                    int i = cUsed[u];
+                    Transform tb = cBones[i];
+                    if (tb != null) Flat(tb.localToWorldMatrix * cBind[i], cSkin, i);
+                }
+            }
+            clothsPrepared = anyCloth;
+            return anyCloth;
+        }
+
+        public bool PrepareFrame(float deltaTime)
+        {
+            if (!PrepareBody(deltaTime)) return false;
+            ComputeBody();
+            return PrepareCloths();
+        }
+
+        public void ComputeFrame()
+        {
+            if (!clothsPrepared) return;
+            Under = Left = 0; Deepest = DeepestLeft = 0;
+            if (nativeBody != IntPtr.Zero && NativeAccel.Available)
+            {
+                bool allNative = true;
+                int nc = 0;
+                for (int ci = 0; ci < cloths.Count; ci++)
+                {
+                    Cloth c = cloths[ci];
+                    if (!c.Active) continue;
+                    if (c.NativeHandle == IntPtr.Zero) { allNative = false; break; }
+                    if (nc == serialNativeHandles.Length) Array.Resize(ref serialNativeHandles, serialNativeHandles.Length * 2);
+                    serialNativeHandles[nc++] = c.NativeHandle;
+                }
+                if (allNative && nc > 0)
+                {
+                    SgBatchTimings timings;
+                    NativeAccel.ClothRunBatch(serialNativeHandles, nc, false, out timings);
+                    NativeAccel.BodyGetStats(nativeBody, out Under, out Deepest);
+                    for (int ci = 0; ci < cloths.Count; ci++)
+                        if (cloths[ci].Active) cloths[ci].NeedUpload = NativeAccel.ClothNeedUpload(cloths[ci].NativeHandle);
+                    return;
+                }
+            }
+            for (int ci = 0; ci < cloths.Count; ci++)
+            {
+                Cloth c = cloths[ci];
+                if (!c.Active) continue;
+                SkinClothMath(c);
+                c.AnyMoved = Carry(c, frameKeep, frameMost, frameInsideThreshSq);
+                for (int round = 0; round < 3; round++)
+                {
+                    float deep; int under, hits = PushRange(c, 0, c.Count, frameMargin, round == 0, out under, out deep);
+                    Under += under; if (deep > Deepest) Deepest = deep;
+                    if (!fast) hits += PushMiddlesSerial(c, frameMargin, round == 0);
+                    if (hits == 0) break;
+                    c.AnyMoved = true;
+                    if (round < 2)
+                    {
+                        int sr = round == 0 ? spread : (spread < 3 ? spread : 3);
+                        for (int r = 0; r < sr; r++) { SmoothRange(c, 0, c.Count); SwapDisp(c); }
+                    }
+                }
+                WriteMath(c, c.AnyMoved);
+            }
+        }
+
+        public void ApplyFrame()
+        {
+            if (!clothsPrepared) { bodyPrepared = false; return; }
+            clothsPrepared = false; bodyPrepared = false;
+            for (int ci = 0; ci < cloths.Count; ci++)
+            {
+                Cloth c = cloths[ci];
+                if (c.NeedUpload) { c.Copy.vertices = c.Output; c.NeedUpload = false; }
+            }
+            Ms += ((System.Diagnostics.Stopwatch.GetTimestamp() - frameStartTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency - Ms) * .05;
+        }
+
+        // ---- Fine-grained parallel batch runner across all active ClothPasses ----
+        struct PushChunk { public Cloth C; public int Start, End, Hits, Under; public float Deepest; }
+        struct MidChunk { public Cloth C; public int Start, End; public List<MidHit> Hits; }
+        struct SmoothChunk { public Cloth C; public int Start, End; }
+        struct SkinChunk { public Cloth C; public int Start, End; public bool AnyWrap; }
+
+        static readonly List<Cloth> batchCloths = new List<Cloth>();
+        static readonly List<Cloth> roundCloths = new List<Cloth>();
+        static readonly WorkPool serialPool = new WorkPool(0);
+        static IntPtr[] batchNativeHandles = new IntPtr[32];
+        static IntPtr[] serialNativeHandles = new IntPtr[8];
+        static PushChunk[] pushChunks = new PushChunk[128];
+        static MidChunk[] midChunks = new MidChunk[192];
+        static SmoothChunk[] smoothChunks = new SmoothChunk[128];
+        static SkinChunk[] skinChunks = new SkinChunk[96];
+        static bool batchFirst;
+        static readonly Action<int> runSkinChunk = delegate(int i)
+        {
+            SkinChunk ch = skinChunks[i];
+            Cloth c = ch.C;
+            SkinClothRange(c, ch.Start, ch.End);
+            ClothPass p = c.Owner;
+            bool anyW = false;
+            int[] wrap = c.Wrap; float[] tx = c.Tx, ty = c.Ty, tz = c.Tz;
+            bool doCover = p.cover;
+            if (doCover)
+            {
+                for (int k = ch.Start; k < ch.End; k++)
+                {
+                    if (p.Around(c, k, out tx[k], out ty[k], out tz[k])) anyW = true;
+                    else wrap[k] = 0;
+                }
+            }
+            else
+            {
+                for (int k = ch.Start; k < ch.End; k++) wrap[k] = 0;
+            }
+            ch.AnyWrap = anyW;
+            skinChunks[i] = ch;
+        };
+        static readonly Action<int> runCarryFinish = delegate(int i)
+        {
+            Cloth c = batchCloths[i];
+            ClothPass p = c.Owner;
+            c.AnyMoved = p.CarryFinish(c, c.AnyMoved, p.frameKeep, p.frameMost, p.frameInsideThreshSq);
+            c.RoundActive = true;
+        };
+        static readonly Action<int> runPushChunk = delegate(int i)
+        {
+            PushChunk ch = pushChunks[i];
+            ClothPass p = ch.C.Owner;
+            float deep = 0f; int under;
+            ch.Hits = p.PushRange(ch.C, ch.Start, ch.End, p.frameMargin, batchFirst, out under, out deep);
+            ch.Under = under; ch.Deepest = deep;
+            pushChunks[i] = ch;
+        };
+        static readonly Action<int> runMidChunk = delegate(int i)
+        {
+            MidChunk ch = midChunks[i];
+            ch.Hits.Clear();
+            ClothPass p = ch.C.Owner;
+            p.PushMiddlesRange(ch.C, ch.Start, ch.End, p.frameMargin, batchFirst, ch.Hits);
+        };
+        static readonly Action<int> runSmoothChunk = delegate(int i)
+        {
+            SmoothChunk ch = smoothChunks[i];
+            SmoothRange(ch.C, ch.Start, ch.End);
+        };
+        static readonly Action<int> runWriteCloth = delegate(int i)
+        {
+            Cloth c = batchCloths[i];
+            WriteMath(c, c.AnyMoved);
+        };
+
+        internal static void RunBatch(List<ClothPass> passes, WorkPool pool)
+        {
+            batchCloths.Clear();
+            for (int pi = 0; pi < passes.Count; pi++)
+            {
+                ClothPass p = passes[pi];
+                if (!p.clothsPrepared) continue;
+                p.Under = p.Left = 0; p.Deepest = p.DeepestLeft = 0f;
+                for (int ci = 0; ci < p.cloths.Count; ci++)
+                    if (p.cloths[ci].Active) batchCloths.Add(p.cloths[ci]);
+            }
+            int totalCloths = batchCloths.Count;
+            if (totalCloths == 0) return;
+
+            if (NativeAccel.Available)
+            {
+                bool allNative = true;
+                if (batchNativeHandles.Length < totalCloths) batchNativeHandles = new IntPtr[totalCloths * 2];
+                for (int i = 0; i < totalCloths; i++)
+                {
+                    IntPtr h = batchCloths[i].NativeHandle;
+                    if (h == IntPtr.Zero) { allNative = false; break; }
+                    batchNativeHandles[i] = h;
+                }
+                if (allNative)
+                {
+                    SgBatchTimings t;
+                    NativeAccel.ClothRunBatch(batchNativeHandles, totalCloths, false, out t);
+                    for (int pi = 0; pi < passes.Count; pi++)
+                    {
+                        ClothPass p = passes[pi];
+                        if (p.clothsPrepared && p.nativeBody != IntPtr.Zero)
+                            NativeAccel.BodyGetStats(p.nativeBody, out p.Under, out p.Deepest);
+                    }
+                    for (int i = 0; i < totalCloths; i++)
+                        batchCloths[i].NeedUpload = NativeAccel.ClothNeedUpload(batchCloths[i].NativeHandle);
+                    return;
+                }
+            }
+
+            // 1. Chunked SkinCloth + Around, then CarryFinish per Cloth.
+            if (pool == null) pool = serialPool;
+            int skc = 0;
+            for (int i = 0; i < totalCloths; i++)
+            {
+                Cloth c = batchCloths[i];
+                c.AnyMoved = false; // temporarily stores anyWrap
+                for (int s = 0; s < c.Count; s += SkinChunkSize)
+                {
+                    if (skc == skinChunks.Length) Array.Resize(ref skinChunks, skinChunks.Length * 2);
+                    int e = s + SkinChunkSize; if (e > c.Count) e = c.Count;
+                    skinChunks[skc++] = new SkinChunk { C = c, Start = s, End = e };
+                }
+            }
+            pool.Run(skc, runSkinChunk);
+            for (int i = 0; i < skc; i++) if (skinChunks[i].AnyWrap) skinChunks[i].C.AnyMoved = true;
+            pool.Run(totalCloths, runCarryFinish);
+
+            // 2. Push -> PushMiddles -> Smooth (up to 3 rounds), chunked across all workers.
+            for (int round = 0; round < 3; round++)
+            {
+                batchFirst = round == 0;
+                int pc = 0, mc = 0;
+                roundCloths.Clear();
+                for (int i = 0; i < totalCloths; i++)
+                {
+                    Cloth c = batchCloths[i];
+                    if (!c.RoundActive) continue;
+                    c.RoundHits = 0;
+                    roundCloths.Add(c);
+                    for (int s = 0; s < c.Count; s += PushChunkSize)
+                    {
+                        if (pc == pushChunks.Length) Array.Resize(ref pushChunks, pushChunks.Length * 2);
+                        int e = s + PushChunkSize; if (e > c.Count) e = c.Count;
+                        pushChunks[pc++] = new PushChunk { C = c, Start = s, End = e };
+                    }
+                    if (!c.Owner.fast && c.PrimCount > 0)
+                    {
+                        for (int s = 0; s < c.PrimCount; s += MidChunkSize)
+                        {
+                            if (mc == midChunks.Length) Array.Resize(ref midChunks, midChunks.Length * 2);
+                            List<MidHit> buf = midChunks[mc].Hits;
+                            if (buf == null) buf = new List<MidHit>(16);
+                            int e = s + MidChunkSize; if (e > c.PrimCount) e = c.PrimCount;
+                            midChunks[mc++] = new MidChunk { C = c, Start = s, End = e, Hits = buf };
+                        }
+                    }
+                }
+                if (roundCloths.Count == 0) break;
+
+                pool.Run(pc, runPushChunk);
+                for (int i = 0; i < pc; i++)
+                {
+                    PushChunk ch = pushChunks[i];
+                    ch.C.RoundHits += ch.Hits;
+                    if (ch.Under > 0)
+                    {
+                        ClothPass o = ch.C.Owner;
+                        o.Under += ch.Under;
+                        if (ch.Deepest > o.Deepest) o.Deepest = ch.Deepest;
+                    }
+                }
+                if (mc > 0)
+                {
+                    pool.Run(mc, runMidChunk);
+                    for (int i = 0; i < roundCloths.Count; i++)
+                    {
+                        Cloth rc = roundCloths[i];
+                        if (++rc.CurTouchStamp == 0) { Array.Clear(rc.MidTouchStamp, 0, rc.MidTouchStamp.Length); rc.CurTouchStamp = 1; }
+                    }
+                    // Apply rare PushMiddles hits sequentially, re-evaluating any hit whose vertices were already shifted this round.
+                    for (int i = 0; i < mc; i++)
+                    {
+                        List<MidHit> list = midChunks[i].Hits;
+                        int hCount = list.Count;
+                        if (hCount == 0) continue;
+                        Cloth c = midChunks[i].C;
+                        ClothPass o = c.Owner;
+                        for (int h = 0; h < hCount; h++)
+                            if (o.ApplyMidHit(c, list[h], o.frameMargin)) c.RoundHits++;
+                    }
+                }
+
+                int maxSmooth = 0;
+                int sc = 0;
+                for (int i = 0; i < roundCloths.Count; i++)
+                {
+                    Cloth c = roundCloths[i];
+                    if (c.RoundHits == 0) { c.RoundActive = false; continue; }
+                    c.AnyMoved = true;
+                    if (round < 2)
+                    {
+                        int sr = round == 0 ? c.Owner.spread : (c.Owner.spread < 3 ? c.Owner.spread : 3);
+                        if (sr > maxSmooth) maxSmooth = sr;
+                        for (int s = 0; s < c.Count; s += SmoothChunkSize)
+                        {
+                            if (sc == smoothChunks.Length) Array.Resize(ref smoothChunks, smoothChunks.Length * 2);
+                            int e = s + SmoothChunkSize; if (e > c.Count) e = c.Count;
+                            smoothChunks[sc++] = new SmoothChunk { C = c, Start = s, End = e };
+                        }
+                    }
+                }
+                if (round < 2 && sc > 0 && maxSmooth > 0)
+                {
+                    for (int sr = 0; sr < maxSmooth; sr++)
+                    {
+                        pool.Run(sc, runSmoothChunk);
+                        for (int i = 0; i < roundCloths.Count; i++) if (roundCloths[i].RoundActive) SwapDisp(roundCloths[i]);
+                    }
+                }
+            }
+
+            // 3. Inverse 3x3 write-back to output array (last batch of the frame: sleep workers immediately after!).
+            pool.Run(totalCloths, runWriteCloth, false);
+        }
+
+        // Start from last frame's move, fading: cloth glides back instead of dropping.
+        bool Carry(Cloth c, float keep, float most, float insideThreshSq)
+        {
+            int count = c.Count;
+            int[] wrap = c.Wrap; float[] tx = c.Tx, ty = c.Ty, tz = c.Tz;
+            bool doCover = cover, anyWrap = false;
+            for (int i = 0; i < count; i++)
+            {
+                if (doCover && Around(c, i, out tx[i], out ty[i], out tz[i])) anyWrap = true;
+                else wrap[i] = 0;
+            }
+            return CarryFinish(c, anyWrap, keep, most, insideThreshSq);
+        }
+
+        bool CarryFinish(Cloth c, bool anyWrap, float keep, float most, float insideThreshSq)
         {
             bool any = false;
-            for (int i = 0; i < c.Count; i++) if (!cover || !Around(c, i, out c.Tx[i], out c.Ty[i], out c.Tz[i])) c.Wrap[i] = 0;
-            // One point going round a limb alone is a spike: it needs its neighbours with it.
-            for (int i = 0; i < c.Count; i++)
+            int count = c.Count;
+            int[] wrap = c.Wrap, start = c.Start, near = c.Near;
+            float[] tx = c.Tx, ty = c.Ty, tz = c.Tz, dx = c.Dx, dy = c.Dy, dz = c.Dz;
+            bool[] round = c.Round;
+            if (anyWrap)
             {
-                if (c.Wrap[i] == 0) continue; int with = 0, all = c.Start[i + 1] - c.Start[i];
-                for (int k = c.Start[i]; k < c.Start[i + 1]; k++) if (c.Wrap[c.Near[k]] != 0) with++;
-                if (with * 4 < all * (c.Round[i] ? 1 : 2)) c.Wrap[i] = -c.Wrap[i];
-            }
-            for (int i = 0; i < c.Count; i++)
-            {
-                if (c.Wrap[i] < 0) c.Wrap[i] = 0;
-                float x = 0, y = 0, z = 0;
-                if (c.Moved)
+                for (int i = 0; i < count; i++)
                 {
-                    float hx = c.Hx[i], hy = c.Hy[i], hz = c.Hz[i]; int o = i * 9; float[] M = c.M;
-                    x = M[o] * hx + M[o + 1] * hy + M[o + 2] * hz; y = M[o + 3] * hx + M[o + 4] * hy + M[o + 5] * hz; z = M[o + 6] * hx + M[o + 7] * hy + M[o + 8] * hz;
-                    float l = (float)Math.Sqrt(x * x + y * y + z * z), k = l < 1e-5f ? 0 : c.Wrap[i] > 0 || Inside(c, i) ? Math.Max(keep, 1 - most / l) : keep; x *= k; y *= k; z *= k;
+                    if (wrap[i] == 0) continue; int with = 0, all = start[i + 1] - start[i];
+                    for (int k = start[i]; k < start[i + 1]; k++) if (wrap[near[k]] != 0) with++;
+                    if (with * 4 < all * (round[i] ? 1 : 2)) wrap[i] = -wrap[i];
                 }
-                if (c.Wrap[i] > 0) { float f = c.Round[i] ? .35f : 1f; x += (c.Tx[i] - x) * f; y += (c.Ty[i] - y) * f; z += (c.Tz[i] - z) * f; }
-                c.Round[i] = c.Wrap[i] > 0;
-                c.Dx[i] = x; c.Dy[i] = y; c.Dz[i] = z; if (x != 0 || y != 0 || z != 0) any = true;
+            }
+            bool moved = c.Moved;
+            float[] hxA = c.Hx, hyA = c.Hy, hzA = c.Hz, M = c.M;
+            for (int i = 0; i < count; i++)
+            {
+                int wi = wrap[i];
+                if (wi < 0) wrap[i] = wi = 0;
+                float x = 0f, y = 0f, z = 0f;
+                if (moved)
+                {
+                    float hx = hxA[i], hy = hyA[i], hz = hzA[i];
+                    if (hx != 0f || hy != 0f || hz != 0f)
+                    {
+                        int o = i * 9;
+                        x = M[o] * hx + M[o + 1] * hy + M[o + 2] * hz;
+                        y = M[o + 3] * hx + M[o + 4] * hy + M[o + 5] * hz;
+                        z = M[o + 6] * hx + M[o + 7] * hy + M[o + 8] * hz;
+                        float lSq = x * x + y * y + z * z;
+                        if (lSq >= 1e-10f)
+                        {
+                            // Exact algebraic identity: if 1 - most/l <= keep (i.e. l <= most/(1-keep)),
+                            // Math.Max(keep, 1 - most/l) == keep regardless of Inside(c, i).
+                            float k = keep;
+                            if (lSq > insideThreshSq)
+                            {
+                                float alt = 1f - most / (float)Math.Sqrt(lSq);
+                                if (alt > keep && (wi > 0 || Inside(c, i))) k = alt;
+                            }
+                            x *= k; y *= k; z *= k;
+                        }
+                        else { x = y = z = 0f; }
+                    }
+                }
+                if (wi > 0) { float f = round[i] ? .35f : 1f; x += (tx[i] - x) * f; y += (ty[i] - y) * f; z += (tz[i] - z) * f; }
+                round[i] = wi > 0;
+                dx[i] = x; dy[i] = y; dz[i] = z;
+                if (x != 0f || y != 0f || z != 0f) any = true;
             }
             return any;
         }
 
-        // Would this point be in the body without us? If not, the push on it is a leftover and may go at once.
         bool Inside(Cloth c, int i)
         {
-            // No wanted side: the nearest skin, whichever way it faces.
             int hit; float height; return Skin(c.Px[i], c.Py[i], c.Pz[i], 0, 0, 0, 2, out hit, out height) && height < gapSkin;
         }
 
-        // Which way is outward for this point on this limb, square to the limb. False when there is no such way.
-        static bool Outward(Cloth c, int i, Limb m, Matrix4x4 f, out float sx, out float sy, out float sz)
+        bool Outward(Cloth c, int i, Limb m, out float sx, out float sy, out float sz)
         {
             float ox = c.Ox[i], oy = c.Oy[i], oz = c.Oz[i];
-            sx = f.m00 * ox + f.m01 * oy + f.m02 * oz; sy = f.m10 * ox + f.m11 * oy + f.m12 * oz; sz = f.m20 * ox + f.m21 * oy + f.m22 * oz;
-            if (m != null) { float along = (sx * m.Axis.x + sy * m.Axis.y + sz * m.Axis.z) / m.LengthSq; sx -= m.Axis.x * along; sy -= m.Axis.y * along; sz -= m.Axis.z * along; }
-            float l = (float)Math.Sqrt(sx * sx + sy * sy + sz * sz); if (l < 1e-5f) return false; sx /= l; sy /= l; sz /= l; return true;
+            if (m != null)
+            {
+                sx = m.S00 * ox + m.S01 * oy + m.S02 * oz;
+                sy = m.S10 * ox + m.S11 * oy + m.S12 * oz;
+                sz = m.S20 * ox + m.S21 * oy + m.S22 * oz;
+                float along = (sx * m.Ax + sy * m.Ay + sz * m.Az) * m.InvLengthSq;
+                sx -= m.Ax * along; sy -= m.Ay * along; sz -= m.Az * along;
+            }
+            else
+            {
+                sx = hip00 * ox + hip01 * oy + hip02 * oz;
+                sy = hip10 * ox + hip11 * oy + hip12 * oz;
+                sz = hip20 * ox + hip21 * oy + hip22 * oz;
+            }
+            float lSq = sx * sx + sy * sy + sz * sz;
+            if (lSq < 1e-10f) return false;
+            float invL = 1f / (float)Math.Sqrt(lSq); sx *= invL; sy *= invL; sz *= invL; return true;
         }
 
-        // Cloth on the far side of a limb from where it belongs: the limb went through it. Gives the move that takes it back
-        // over. It starts late and stops late, so a point near the edge does not change its mind every frame.
         bool Around(Cloth c, int i, out float tx, out float ty, out float tz)
         {
             tx = ty = tz = 0; float x = c.Px[i], y = c.Py[i], z = c.Pz[i]; int held = c.Wrap[i]; c.Wrap[i] = 0;
-            for (int l = 0; l < limbs.Count; l++)
+            int limbCount = limbs.Count;
+            for (int l = 0; l < limbCount; l++)
             {
                 bool mine = held == l + 1; if (held > 0 && !mine) continue;
-                Limb m = limbs[l]; float dx = x - m.Pa.x, dy = y - m.Pa.y, dz = z - m.Pa.z, t = (dx * m.Axis.x + dy * m.Axis.y + dz * m.Axis.z) / m.LengthSq, from = m.Hip ? mine ? .12f : .2f : mine ? -.2f : -.14f;
+                Limb m = limbs[l];
+                float dx = x - m.Pax, dy = y - m.Pay, dz = z - m.Paz;
+                float t = (dx * m.Ax + dy * m.Ay + dz * m.Az) * m.InvLengthSq;
+                float from = m.Hip ? (mine ? .12f : .2f) : (mine ? -.2f : -.14f);
                 if (t < from || t > (mine ? 1.2f : 1.14f)) continue;
-                dx -= m.Axis.x * t; dy -= m.Axis.y * t; dz -= m.Axis.z * t;
-                float thick = m.Radius[Math.Max(0, Math.Min(7, (int)(t * 8)))], d = (float)Math.Sqrt(dx * dx + dy * dy + dz * dz); if (d > thick * (mine ? 1.5f : 1.15f)) continue;
-                float sx, sy, sz; if (!Outward(c, i, m, m.Skin, out sx, out sy, out sz)) continue;
+                dx -= m.Ax * t; dy -= m.Ay * t; dz -= m.Az * t;
+                int slice = (int)(t * 8f); if (slice < 0) slice = 0; else if (slice > 7) slice = 7;
+                float thick = m.Radius[slice];
+                float dSq = dx * dx + dy * dy + dz * dz;
+                float maxR = thick * (mine ? 1.5f : 1.15f);
+                if (dSq > maxR * maxR) continue;
+                float sx, sy, sz; if (!Outward(c, i, m, out sx, out sy, out sz)) continue;
                 float dot = dx * sx + dy * sy + dz * sz; if (dot > thick * (mine ? .1f : -.25f)) continue;
-                // Mirror it to the right side, at the skin.
-                float ux = dx - (dot < 0 ? 2 * dot * sx : 0), uy = dy - (dot < 0 ? 2 * dot * sy : 0), uz = dz - (dot < 0 ? 2 * dot * sz : 0), blend = Math.Min(1f, d / thick);
-                float ul = (float)Math.Sqrt(ux * ux + uy * uy + uz * uz); if (ul > 1e-6f) { ux = ux / ul * blend + sx * (1 - blend); uy = uy / ul * blend + sy * (1 - blend); uz = uz / ul * blend + sz * (1 - blend); } else { ux = sx; uy = sy; uz = sz; }
-                ul = (float)Math.Sqrt(ux * ux + uy * uy + uz * uz); if (ul < 1e-5f) { ux = sx; uy = sy; uz = sz; ul = 1; } ux /= ul; uy /= ul; uz /= ul;
+                float d = (float)Math.Sqrt(dSq);
+                float ux = dx - (dot < 0 ? 2 * dot * sx : 0), uy = dy - (dot < 0 ? 2 * dot * sy : 0), uz = dz - (dot < 0 ? 2 * dot * sz : 0);
+                float blend = d < thick ? d / thick : 1f;
+                float ulSq = ux * ux + uy * uy + uz * uz;
+                if (ulSq > 1e-12f) { float invU = blend / (float)Math.Sqrt(ulSq); float ob = 1f - blend; ux = ux * invU + sx * ob; uy = uy * invU + sy * ob; uz = uz * invU + sz * ob; } else { ux = sx; uy = sy; uz = sz; }
+                ulSq = ux * ux + uy * uy + uz * uz;
+                if (ulSq < 1e-10f) { ux = sx; uy = sy; uz = sz; } else { float invU = 1f / (float)Math.Sqrt(ulSq); ux *= invU; uy *= invU; uz *= invU; }
                 float qx = x - dx + ux * thick, qy = y - dy + uy * thick, qz = z - dz + uz * thick, height; int hit;
-                if (Skin(qx, qy, qz, ux, uy, uz, 2, out hit, out height)) { float back = c.Gap[i] + gapSkin - height; qx += wnx[hit] * back; qy += wny[hit] * back; qz += wnz[hit] * back; }
+                if (Skin(qx, qy, qz, ux, uy, uz, 2, out hit, out height)) { float back = c.Gap[i] + gapSkin - height; int hp = hit * 6; qx += gridPts[hp + 3] * back; qy += gridPts[hp + 4] * back; qz += gridPts[hp + 5] * back; }
                 tx = qx - x; ty = qy - y; tz = qz - z; c.Wrap[i] = l + 1; return true;
             }
             return false;
         }
 
-        int PushMiddles(Cloth c, float margin)
+        unsafe void PushMiddlesRange(Cloth c, int startIdx, int endIdx, float margin, bool first, List<MidHit> outHits)
         {
-            int hits = 0; int[] mid = c.Mid; float[] part = c.Part; float gap = margin * .5f;
-            for (int m = 0; m < mid.Length; m += 3)
+            if (startIdx >= endIdx) return;
+            float gap = margin * .5f, gapPlus = gap + .005f;
+            float mnX = minX, mnY = minY, mnZ = minZ;
+            int lgx = gx, lgy = gy, lgz = gz;
+            fixed (int* primA = c.PrimA, primB = c.PrimB, primC = c.PrimC, cs = cellStart)
+            fixed (byte* primType = c.PrimType)
+            fixed (bool* primLastHit = c.PrimLastHit, ptChanged = c.PtChanged)
+            fixed (float* Wx = c.Wx, Wy = c.Wy, Wz = c.Wz, High = c.High, Sx = c.Sx, Sy = c.Sy, Sz = c.Sz, gp = gridPts)
             {
-                int a = mid[m], b = mid[m + 1], d = mid[m + 2];
-                float low = Math.Min(c.High[a], Math.Min(c.High[b], c.High[d])); if (low > .035f) continue;
-                // An edge can only dip under a round limb by its length squared over eight radii.
-                float ax = c.Px[a] + c.Dx[a] - c.Px[b] - c.Dx[b], ay = c.Py[a] + c.Dy[a] - c.Py[b] - c.Dy[b], az = c.Pz[a] + c.Dz[a] - c.Pz[b] - c.Dz[b], far = ax * ax + ay * ay + az * az;
-                if (d != a) { ax = c.Px[a] + c.Dx[a] - c.Px[d] - c.Dx[d]; ay = c.Py[a] + c.Dy[a] - c.Py[d] - c.Dy[d]; az = c.Pz[a] + c.Dz[a] - c.Pz[d] - c.Dz[d]; far = Math.Max(far, ax * ax + ay * ay + az * az); }
-                if (low > gap + .005f + far * 3.5f) continue;
-                float u = part[m], v = part[m + 1], w = part[m + 2];
-                float x = (c.Px[a] + c.Dx[a]) * u + (c.Px[b] + c.Dx[b]) * v + (c.Px[d] + c.Dx[d]) * w, y = (c.Py[a] + c.Dy[a]) * u + (c.Py[b] + c.Dy[b]) * v + (c.Py[d] + c.Dy[d]) * w, z = (c.Pz[a] + c.Dz[a]) * u + (c.Pz[b] + c.Dz[b]) * v + (c.Pz[d] + c.Dz[d]) * w;
-                float sx = c.Sx[a] * u + c.Sx[b] * v + c.Sx[d] * w, sy = c.Sy[a] * u + c.Sy[b] * v + c.Sy[d] * w, sz = c.Sz[a] * u + c.Sz[b] * v + c.Sz[d] * w, l = (float)Math.Sqrt(sx * sx + sy * sy + sz * sz); if (l < 1e-5f) continue;
-                int hit; float height; if (!Skin(x, y, z, sx / l, sy / l, sz / l, 1, out hit, out height) || height >= gap || height < -Reach) continue;
-                float ex = x - wx[hit], ey = y - wy[hit], ez = z - wz[hit]; if (ex * ex + ey * ey + ez * ez - height * height > Cell * Cell) continue;
-                float by = (gap - height) / (u * u + v * v + w * w);
-                Shift(c, a, hit, by * u); Shift(c, b, hit, by * v); if (w > 0) Shift(c, d, hit, by * w); hits++;
+                for (int p = startIdx; p < endIdx; p++)
+                {
+                    byte type = primType[p];
+                    int a = primA[p], b = primB[p];
+                    if (type <= 2)
+                    {
+                        if (!first && !primLastHit[p] && !ptChanged[a] && !ptChanged[b]) continue;
+                        primLastHit[p] = false;
+                        float ha = High[a], hb = High[b];
+                        float low = ha < hb ? ha : hb;
+                        if (low > .035f) continue;
+                        float pax = Wx[a], pay = Wy[a], paz = Wz[a];
+                        float pbx = Wx[b], pby = Wy[b], pbz = Wz[b];
+                        float ex0 = pax - pbx, ey0 = pay - pby, ez0 = paz - pbz;
+                        float far = ex0 * ex0 + ey0 * ey0 + ez0 * ez0;
+                        if (low > gapPlus + far * 3.5f) continue;
+                        float sax = Sx[a], say = Sy[a], saz = Sz[a], sbx = Sx[b], sby = Sy[b], sbz = Sz[b];
+                        bool hitAny = false;
+                        int samples = type == 2 ? 3 : 1;
+                        for (int si = 0; si < samples; si++)
+                        {
+                            float u, v, invNorm;
+                            if (si == 0) { u = .5f; v = .5f; invNorm = 2f; }
+                            else if (si == 1) { u = .75f; v = .25f; invNorm = 1.6f; }
+                            else { u = .25f; v = .75f; invNorm = 1.6f; }
+                            float sx = sax * u + sbx * v, sy = say * u + sby * v, sz = saz * u + sbz * v;
+                            float lSq = sx * sx + sy * sy + sz * sz; if (lSq < 1e-10f) continue;
+                            float invL = 1f / (float)Math.Sqrt(lSq);
+                            sx *= invL; sy *= invL; sz *= invL;
+                            float x = pax * u + pbx * v, y = pay * u + pby * v, z = paz * u + pbz * v;
+                            float fx = (x - mnX) * InvCell; int ci = (int)fx; if (fx < ci) ci--; if (ci < -1 || ci > lgx) continue;
+                            float fy = (y - mnY) * InvCell; int cj = (int)fy; if (fy < cj) cj--; if (cj < -1 || cj > lgy) continue;
+                            float fz = (z - mnZ) * InvCell; int cl = (int)fz; if (fz < cl) cl--; if (cl < -1 || cl > lgz) continue;
+                            int i0 = ci > 0 ? ci - 1 : 0, i1 = ci + 1 < lgx ? ci + 1 : lgx - 1;
+                            int j0 = cj > 0 ? cj - 1 : 0, j1 = cj + 1 < lgy ? cj + 1 : lgy - 1;
+                            int l0 = cl > 0 ? cl - 1 : 0, l1 = cl + 1 < lgz ? cl + 1 : lgz - 1;
+                            int hit = -1; float best = 1e9f;
+                            for (int ii = i0; ii <= i1; ii++)
+                            {
+                                int iBase = ii * lgy;
+                                for (int jj = j0; jj <= j1; jj++)
+                                {
+                                    int row = (iBase + jj) * lgz;
+                                    int s = cs[row + l0], e = cs[row + l1 + 1];
+                                    float* ptr = gp + s * 6;
+                                    for (; s < e; s++, ptr += 6)
+                                    {
+                                        float dx = x - ptr[0], dy = y - ptr[1], dz = z - ptr[2], q = dx * dx + dy * dy + dz * dz;
+                                        if (q >= best || ptr[3] * sx + ptr[4] * sy + ptr[5] * sz < -.15f) continue;
+                                        best = q; hit = s;
+                                    }
+                                }
+                            }
+                            if (hit < 0) continue;
+                            float* hp = gp + hit * 6;
+                            float ex = x - hp[0], ey = y - hp[1], ez = z - hp[2];
+                            float height = ex * hp[3] + ey * hp[4] + ez * hp[5];
+                            if (height >= gap || height < -Reach) continue;
+                            if (ex * ex + ey * ey + ez * ez - height * height > CellSq) continue;
+                            outHits.Add(new MidHit { A = a, B = b, D = a, U = u, V = v, W = 0f, InvNorm = invNorm, Hit = hit, By = (gap - height) * invNorm, IsTri = false });
+                            hitAny = true;
+                        }
+                        primLastHit[p] = hitAny;
+                    }
+                    else
+                    {
+                        int d = primC[p];
+                        if (!first && !primLastHit[p] && !ptChanged[a] && !ptChanged[b] && !ptChanged[d]) continue;
+                        primLastHit[p] = false;
+                        float ha = High[a], hb = High[b], hd = High[d];
+                        float low = ha < hb ? ha : hb; if (hd < low) low = hd;
+                        if (low > .035f) continue;
+                        float pax = Wx[a], pay = Wy[a], paz = Wz[a];
+                        float pbx = Wx[b], pby = Wy[b], pbz = Wz[b];
+                        float pdx = Wx[d], pdy = Wy[d], pdz = Wz[d];
+                        float ex0 = pax - pbx, ey0 = pay - pby, ez0 = paz - pbz;
+                        float far = ex0 * ex0 + ey0 * ey0 + ez0 * ez0;
+                        float ex1 = pax - pdx, ey1 = pay - pdy, ez1 = paz - pdz;
+                        float f1 = ex1 * ex1 + ey1 * ey1 + ez1 * ez1;
+                        if (f1 > far) far = f1;
+                        if (low > gapPlus + far * 3.5f) continue;
+                        float sax = Sx[a], say = Sy[a], saz = Sz[a], sbx = Sx[b], sby = Sy[b], sbz = Sz[b], sdx = Sx[d], sdy = Sy[d], sdz = Sz[d];
+                        bool hitAny = false;
+                        int samples = type == 4 ? 4 : 1;
+                        for (int si = 0; si < samples; si++)
+                        {
+                            float u, v, w, invNorm;
+                            if (si == 0) { u = v = w = 1f / 3f; invNorm = 3f; }
+                            else if (si == 1) { u = .6f; v = .2f; w = .2f; invNorm = 1f / 0.44f; }
+                            else if (si == 2) { u = .2f; v = .6f; w = .2f; invNorm = 1f / 0.44f; }
+                            else { u = .2f; v = .2f; w = .6f; invNorm = 1f / 0.44f; }
+                            float sx = sax * u + sbx * v + sdx * w, sy = say * u + sby * v + sdy * w, sz = saz * u + sbz * v + sdz * w;
+                            float lSq = sx * sx + sy * sy + sz * sz; if (lSq < 1e-10f) continue;
+                            float invL = 1f / (float)Math.Sqrt(lSq);
+                            sx *= invL; sy *= invL; sz *= invL;
+                            float x = pax * u + pbx * v + pdx * w, y = pay * u + pby * v + pdy * w, z = paz * u + pbz * v + pdz * w;
+                            float fx = (x - mnX) * InvCell; int ci = (int)fx; if (fx < ci) ci--; if (ci < -1 || ci > lgx) continue;
+                            float fy = (y - mnY) * InvCell; int cj = (int)fy; if (fy < cj) cj--; if (cj < -1 || cj > lgy) continue;
+                            float fz = (z - mnZ) * InvCell; int cl = (int)fz; if (fz < cl) cl--; if (cl < -1 || cl > lgz) continue;
+                            int i0 = ci > 0 ? ci - 1 : 0, i1 = ci + 1 < lgx ? ci + 1 : lgx - 1;
+                            int j0 = cj > 0 ? cj - 1 : 0, j1 = cj + 1 < lgy ? cj + 1 : lgy - 1;
+                            int l0 = cl > 0 ? cl - 1 : 0, l1 = cl + 1 < lgz ? cl + 1 : lgz - 1;
+                            int hit = -1; float best = 1e9f;
+                            for (int ii = i0; ii <= i1; ii++)
+                            {
+                                int iBase = ii * lgy;
+                                for (int jj = j0; jj <= j1; jj++)
+                                {
+                                    int row = (iBase + jj) * lgz;
+                                    int s = cs[row + l0], e = cs[row + l1 + 1];
+                                    float* ptr = gp + s * 6;
+                                    for (; s < e; s++, ptr += 6)
+                                    {
+                                        float dx = x - ptr[0], dy = y - ptr[1], dz = z - ptr[2], q = dx * dx + dy * dy + dz * dz;
+                                        if (q >= best || ptr[3] * sx + ptr[4] * sy + ptr[5] * sz < -.15f) continue;
+                                        best = q; hit = s;
+                                    }
+                                }
+                            }
+                            if (hit < 0) continue;
+                            float* hp = gp + hit * 6;
+                            float ex = x - hp[0], ey = y - hp[1], ez = z - hp[2];
+                            float height = ex * hp[3] + ey * hp[4] + ez * hp[5];
+                            if (height >= gap || height < -Reach) continue;
+                            if (ex * ex + ey * ey + ez * ez - height * height > CellSq) continue;
+                            outHits.Add(new MidHit { A = a, B = b, D = d, U = u, V = v, W = w, InvNorm = invNorm, Hit = hit, By = (gap - height) * invNorm, IsTri = true });
+                            hitAny = true;
+                        }
+                        primLastHit[p] = hitAny;
+                    }
+                }
             }
-            return hits;
+        }
+
+        bool ApplyMidHit(Cloth c, MidHit mh, float margin)
+        {
+            int stamp = c.CurTouchStamp;
+            int[] stamps = c.MidTouchStamp;
+            int hit = mh.Hit;
+            float by = mh.By;
+            if (stamps[mh.A] == stamp || stamps[mh.B] == stamp || (mh.IsTri && stamps[mh.D] == stamp))
+            {
+                float gap = margin * .5f, gapPlus = gap + .005f;
+                float ha = c.High[mh.A], hb = c.High[mh.B], low = ha < hb ? ha : hb;
+                if (mh.IsTri && c.High[mh.D] < low) low = c.High[mh.D];
+                if (low > .035f) return false;
+                float pax = c.Wx[mh.A], pay = c.Wy[mh.A], paz = c.Wz[mh.A];
+                float pbx = c.Wx[mh.B], pby = c.Wy[mh.B], pbz = c.Wz[mh.B];
+                float ex0 = pax - pbx, ey0 = pay - pby, ez0 = paz - pbz;
+                float far = ex0 * ex0 + ey0 * ey0 + ez0 * ez0;
+                float x, y, z, sx, sy, sz;
+                if (mh.IsTri)
+                {
+                    float pdx = c.Wx[mh.D], pdy = c.Wy[mh.D], pdz = c.Wz[mh.D];
+                    float ex1 = pax - pdx, ey1 = pay - pdy, ez1 = paz - pdz;
+                    float f1 = ex1 * ex1 + ey1 * ey1 + ez1 * ez1;
+                    if (f1 > far) far = f1;
+                    if (low > gapPlus + far * 3.5f) return false;
+                    sx = c.Sx[mh.A] * mh.U + c.Sx[mh.B] * mh.V + c.Sx[mh.D] * mh.W;
+                    sy = c.Sy[mh.A] * mh.U + c.Sy[mh.B] * mh.V + c.Sy[mh.D] * mh.W;
+                    sz = c.Sz[mh.A] * mh.U + c.Sz[mh.B] * mh.V + c.Sz[mh.D] * mh.W;
+                    x = pax * mh.U + pbx * mh.V + pdx * mh.W;
+                    y = pay * mh.U + pby * mh.V + pdy * mh.W;
+                    z = paz * mh.U + pbz * mh.V + pdz * mh.W;
+                }
+                else
+                {
+                    if (low > gapPlus + far * 3.5f) return false;
+                    sx = c.Sx[mh.A] * mh.U + c.Sx[mh.B] * mh.V;
+                    sy = c.Sy[mh.A] * mh.U + c.Sy[mh.B] * mh.V;
+                    sz = c.Sz[mh.A] * mh.U + c.Sz[mh.B] * mh.V;
+                    x = pax * mh.U + pbx * mh.V;
+                    y = pay * mh.U + pby * mh.V;
+                    z = paz * mh.U + pbz * mh.V;
+                }
+                float lSq = sx * sx + sy * sy + sz * sz;
+                if (lSq < 1e-10f) return false;
+                float invL = 1f / (float)Math.Sqrt(lSq);
+                float height;
+                if (!SkinRing1(x, y, z, sx * invL, sy * invL, sz * invL, out hit, out height)) return false;
+                if (height >= gap || height < -Reach) return false;
+                int hp = hit * 6;
+                float ex = x - gridPts[hp], ey = y - gridPts[hp + 1], ez = z - gridPts[hp + 2];
+                if (ex * ex + ey * ey + ez * ez - height * height > CellSq) return false;
+                by = (gap - height) * mh.InvNorm;
+            }
+            Shift(c, mh.A, hit, by * mh.U);
+            Shift(c, mh.B, hit, by * mh.V);
+            stamps[mh.A] = stamp;
+            stamps[mh.B] = stamp;
+            if (mh.W > 0f) { Shift(c, mh.D, hit, by * mh.W); stamps[mh.D] = stamp; }
+            return true;
+        }
+        readonly List<MidHit> serialMidHits = new List<MidHit>(32);
+        int PushMiddlesSerial(Cloth c, float margin, bool first)
+        {
+            serialMidHits.Clear();
+            PushMiddlesRange(c, 0, c.PrimCount, margin, first, serialMidHits);
+            if (++c.CurTouchStamp == 0) { Array.Clear(c.MidTouchStamp, 0, c.MidTouchStamp.Length); c.CurTouchStamp = 1; }
+            int applied = 0, n = serialMidHits.Count;
+            for (int h = 0; h < n; h++)
+                if (ApplyMidHit(c, serialMidHits[h], margin)) applied++;
+            return applied;
         }
 
         void Shift(Cloth c, int i, int hit, float by)
         {
-            float nx = wnx[hit], ny = wny[hit], nz = wnz[hit]; c.Dx[i] += nx * by; c.Dy[i] += ny * by; c.Dz[i] += nz * by;
-            c.Nx[i] = nx; c.Ny[i] = ny; c.Nz[i] = nz; c.Held[i] = true; c.Need[i] = c.Dx[i] * nx + c.Dy[i] * ny + c.Dz[i] * nz;
+            int hp = hit * 6;
+            float nx = gridPts[hp + 3], ny = gridPts[hp + 4], nz = gridPts[hp + 5];
+            float dx = c.Dx[i] + nx * by, dy = c.Dy[i] + ny * by, dz = c.Dz[i] + nz * by;
+            c.Dx[i] = dx; c.Dy[i] = dy; c.Dz[i] = dz;
+            c.Wx[i] = c.Px[i] + dx; c.Wy[i] = c.Py[i] + dy; c.Wz[i] = c.Pz[i] + dz;
+            c.Nx[i] = nx; c.Ny[i] = ny; c.Nz[i] = nz; c.Held[i] = true; c.Need[i] = dx * nx + dy * ny + dz * nz;
         }
 
-        void SkinBody()
+        void SkinBodyMath()
         {
-            for (int i = 0; i < bodySkin.Length; i++) if (bodyUsed[i] && bodyBones[i] != null) { bodySkin[i] = bodyBones[i].localToWorldMatrix * bodyBind[i]; Flat(bodySkin[i], bodyFlat, i); }
             float[] f = bodyFlat;
+            int[] bbA = bb; float[] bwA = bw; byte[] wcA = bodyWCount;
+            float[] bxA = bx, byA = by, bzA = bz, bnxA = bnx, bnyA = bny, bnzA = bnz;
+            float[] wxA = wx, wyA = wy, wzA = wz, wnxA = wnx, wnyA = wny, wnzA = wnz;
+            int count = bodyCount;
             float ax = 1e9f, ay = 1e9f, az = 1e9f, cx = -1e9f, cy = -1e9f, cz = -1e9f;
-            for (int k = 0; k < bodyCount; k++)
+            for (int k = 0; k < count; k++)
             {
-                float x = bx[k], y = by[k], z = bz[k], nx = bnx[k], ny = bny[k], nz = bnz[k], px = 0, py = 0, pz = 0, qx = 0, qy = 0, qz = 0;
-                for (int j = k * 4, e = j + 4; j < e; j++)
+                float x = bxA[k], y = byA[k], z = bzA[k], nx = bnxA[k], ny = bnyA[k], nz = bnzA[k];
+                float px, py, pz, qx, qy, qz;
+                int j = k * 4, wc = wcA[k];
+                if (wc == 1)
                 {
-                    float w = bw[j]; if (w <= 0) continue;
-                    int m = bb[j] * 12; float a = f[m], b = f[m + 1], c = f[m + 2], d = f[m + 4], g = f[m + 5], h = f[m + 6], i = f[m + 8], o = f[m + 9], q = f[m + 10];
-                    px += w * (a * x + b * y + c * z + f[m + 3]); py += w * (d * x + g * y + h * z + f[m + 7]); pz += w * (i * x + o * y + q * z + f[m + 11]);
-                    qx += w * (a * nx + b * ny + c * nz); qy += w * (d * nx + g * ny + h * nz); qz += w * (i * nx + o * ny + q * nz);
+                    int m = bbA[j] * 12;
+                    float a = f[m], b = f[m + 1], c = f[m + 2], d = f[m + 4], g = f[m + 5], h = f[m + 6], i = f[m + 8], o = f[m + 9], q = f[m + 10];
+                    px = a * x + b * y + c * z + f[m + 3]; py = d * x + g * y + h * z + f[m + 7]; pz = i * x + o * y + q * z + f[m + 11];
+                    qx = a * nx + b * ny + c * nz; qy = d * nx + g * ny + h * nz; qz = i * nx + o * ny + q * nz;
                 }
-                float l = (float)Math.Sqrt(qx * qx + qy * qy + qz * qz); if (l < 1e-9f) l = 1;
-                wx[k] = px; wy[k] = py; wz[k] = pz; wnx[k] = qx / l; wny[k] = qy / l; wnz[k] = qz / l;
+                else
+                {
+                    px = py = pz = qx = qy = qz = 0f;
+                    for (int e = j + wc; j < e; j++)
+                    {
+                        float w = bwA[j];
+                        int m = bbA[j] * 12;
+                        float a = f[m], b = f[m + 1], c = f[m + 2], d = f[m + 4], g = f[m + 5], h = f[m + 6], i = f[m + 8], o = f[m + 9], q = f[m + 10];
+                        px += w * (a * x + b * y + c * z + f[m + 3]); py += w * (d * x + g * y + h * z + f[m + 7]); pz += w * (i * x + o * y + q * z + f[m + 11]);
+                        qx += w * (a * nx + b * ny + c * nz); qy += w * (d * nx + g * ny + h * nz); qz += w * (i * nx + o * ny + q * nz);
+                    }
+                }
+                float lSq = qx * qx + qy * qy + qz * qz;
+                float invL = lSq > 1e-18f ? 1f / (float)Math.Sqrt(lSq) : 1f;
+                wxA[k] = px; wyA[k] = py; wzA[k] = pz; wnxA[k] = qx * invL; wnyA[k] = qy * invL; wnzA[k] = qz * invL;
                 if (px < ax) ax = px; if (py < ay) ay = py; if (pz < az) az = pz; if (px > cx) cx = px; if (py > cy) cy = py; if (pz > cz) cz = pz;
             }
             minX = ax; minY = ay; minZ = az;
-            gx = Math.Min(96, (int)((cx - ax) / Cell) + 1); gy = Math.Min(96, (int)((cy - ay) / Cell) + 1); gz = Math.Min(96, (int)((cz - az) / Cell) + 1);
-            int cells = gx * gy * gz;
+            int lgx = (int)((cx - ax) * InvCell) + 1; if (lgx > 96) lgx = 96;
+            int lgy = (int)((cy - ay) * InvCell) + 1; if (lgy > 96) lgy = 96;
+            int lgz = (int)((cz - az) * InvCell) + 1; if (lgz > 96) lgz = 96;
+            gx = lgx; gy = lgy; gz = lgz;
+            maxX = ax + lgx * Cell; maxY = ay + lgy * Cell; maxZ = az + lgz * Cell;
+            int cells = lgx * lgy * lgz;
             if (cellStart.Length < cells + 1) cellStart = new int[cells + 1]; else Array.Clear(cellStart, 0, cells + 1);
-            for (int k = 0; k < bodyCount; k++)
+            int[] cs = cellStart, co = cellOf;
+            float[] gp = gridPts;
+            int gx1 = lgx - 1, gy1 = lgy - 1, gz1 = lgz - 1;
+            for (int k = 0; k < count; k++)
             {
-                int i = Math.Min(gx - 1, (int)((wx[k] - ax) / Cell)), j = Math.Min(gy - 1, (int)((wy[k] - ay) / Cell)), l = Math.Min(gz - 1, (int)((wz[k] - az) / Cell));
-                cellOf[k] = (i * gy + j) * gz + l; cellStart[cellOf[k]]++;
+                int i = (int)((wxA[k] - ax) * InvCell); if (i > gx1) i = gx1;
+                int j = (int)((wyA[k] - ay) * InvCell); if (j > gy1) j = gy1;
+                int l = (int)((wzA[k] - az) * InvCell); if (l > gz1) l = gz1;
+                int cell = (i * lgy + j) * lgz + l;
+                co[k] = cell; cs[cell]++;
             }
-            int sum = 0; for (int i = 0; i <= cells; i++) { int n = i < cells ? cellStart[i] : 0; sum += n; cellStart[i] = sum; }
-            for (int k = bodyCount - 1; k >= 0; k--) cellItems[--cellStart[cellOf[k]]] = k;
-            foreach (Limb limb in limbs)
+            int sum = 0; for (int i = 0; i < cells; i++) { sum += cs[i]; cs[i] = sum; }
+            cs[cells] = sum;
+            for (int k = count - 1; k >= 0; k--)
             {
-                limb.Pa = limb.A.position; limb.Axis = limb.B.position - limb.Pa; limb.LengthSq = Mathf.Max(1e-8f, limb.Axis.sqrMagnitude); limb.Skin = bodySkin[limb.Bone];
-                if (limb.Largest <= 0) Measure(limb);
+                int dst = (--cs[co[k]]) * 6;
+                gp[dst] = wxA[k]; gp[dst + 1] = wyA[k]; gp[dst + 2] = wzA[k];
+                gp[dst + 3] = wnxA[k]; gp[dst + 4] = wnyA[k]; gp[dst + 5] = wnzA[k];
             }
         }
 
-        // How thick the limb is along its length, from the skin around it.
         void Measure(Limb limb)
         {
             for (int k = 0; k < bodyCount; k++)
             {
+#if COM3D2
+                bool mine = false; string want = bodyBones[limb.Bone].name; int side = SideOf(want), part = PartOf(want);
+                for (int j = k * 4; j < k * 4 + 4; j++) if (bw[j] > .4f && bodyBones[bb[j]] != null) { string n = bodyBones[bb[j]].name; if (PartOf(n) == part && SideOf(n) == side) mine = true; }
+#else
                 bool mine = false; string want = bodyBones[limb.Bone].name; char side = want[want.Length - 1]; string part = want.Contains("thigh") ? "thigh" : "leg";
                 for (int j = k * 4; j < k * 4 + 4; j++) if (bw[j] > .4f && bodyBones[bb[j]] != null) { string n = bodyBones[bb[j]].name; if (n.Contains(part) && n[n.Length - 1] == side) mine = true; }
+#endif
                 if (!mine) continue;
                 Vector3 d = new Vector3(wx[k], wy[k], wz[k]) - limb.Pa; float t = Vector3.Dot(d, limb.Axis) / limb.LengthSq; if (t < 0 || t > 1) continue;
                 float r = (d - limb.Axis * t).magnitude; int at = Math.Min(7, (int)(t * 8)); if (r > limb.Radius[at]) limb.Radius[at] = r;
@@ -455,164 +1369,405 @@ namespace SkirtGuard
             if (limb.Largest <= 0) limb.Largest = 1e-4f;
         }
 
-        // 12 floats a bone: reading them is much cheaper here than copying a Matrix4x4 for every weight.
         static void Flat(Matrix4x4 m, float[] f, int i)
         {
             i *= 12; f[i] = m.m00; f[i + 1] = m.m01; f[i + 2] = m.m02; f[i + 3] = m.m03; f[i + 4] = m.m10; f[i + 5] = m.m11; f[i + 6] = m.m12; f[i + 7] = m.m13; f[i + 8] = m.m20; f[i + 9] = m.m21; f[i + 10] = m.m22; f[i + 11] = m.m23;
         }
 
-        static void SkinCloth(Cloth c)
+        static void SkinClothMath(Cloth c) { SkinClothRange(c, 0, c.Count); }
+        static unsafe void SkinClothRange(Cloth c, int startIdx, int endIdx)
         {
-            for (int i = 0; i < c.Bind.Length; i++) if (i < c.Bones.Length && c.Bones[i] != null) Flat(c.Bones[i].localToWorldMatrix * c.Bind[i], c.Skin, i);
-            float[] s = c.Skin;
-            for (int k = 0; k < c.Count; k++)
+            if (startIdx >= endIdx) return;
+            fixed (float* s = c.Skin, W = c.W, M = c.M, Rx = c.Rx, Ry = c.Ry, Rz = c.Rz, Px = c.Px, Py = c.Py, Pz = c.Pz)
+            fixed (int* B = c.B)
+            fixed (byte* WC = c.WCount)
             {
-                float a = 0, b = 0, d = 0, e = 0, f = 0, g = 0, h = 0, i = 0, j = 0, tx = 0, ty = 0, tz = 0;
-                for (int q = k * 4, end = q + 4; q < end; q++)
+                for (int k = startIdx; k < endIdx; k++)
                 {
-                    float w = c.W[q]; if (w <= 0) continue;
-                    int m = c.B[q] * 12;
-                    a += w * s[m]; b += w * s[m + 1]; d += w * s[m + 2]; tx += w * s[m + 3]; e += w * s[m + 4]; f += w * s[m + 5]; g += w * s[m + 6]; ty += w * s[m + 7]; h += w * s[m + 8]; i += w * s[m + 9]; j += w * s[m + 10]; tz += w * s[m + 11];
+                    float a, b, d, e, f, g, h, i, j, tx, ty, tz;
+                    int q = k * 4, wc = WC[k];
+                    if (wc == 1)
+                    {
+                        float* sm = s + B[q] * 12;
+                        a = sm[0]; b = sm[1]; d = sm[2]; tx = sm[3];
+                        e = sm[4]; f = sm[5]; g = sm[6]; ty = sm[7];
+                        h = sm[8]; i = sm[9]; j = sm[10]; tz = sm[11];
+                    }
+                    else
+                    {
+                        a = b = d = e = f = g = h = i = j = tx = ty = tz = 0f;
+                        for (int end = q + wc; q < end; q++)
+                        {
+                            float w = W[q];
+                            float* sm = s + B[q] * 12;
+                            a += w * sm[0]; b += w * sm[1]; d += w * sm[2]; tx += w * sm[3];
+                            e += w * sm[4]; f += w * sm[5]; g += w * sm[6]; ty += w * sm[7];
+                            h += w * sm[8]; i += w * sm[9]; j += w * sm[10]; tz += w * sm[11];
+                        }
+                    }
+                    float* mo = M + k * 9; mo[0] = a; mo[1] = b; mo[2] = d; mo[3] = e; mo[4] = f; mo[5] = g; mo[6] = h; mo[7] = i; mo[8] = j;
+                    float x = Rx[k], y = Ry[k], z = Rz[k];
+                    Px[k] = a * x + b * y + d * z + tx; Py[k] = e * x + f * y + g * z + ty; Pz[k] = h * x + i * y + j * z + tz;
                 }
-                int o = k * 9; float[] M = c.M; M[o] = a; M[o + 1] = b; M[o + 2] = d; M[o + 3] = e; M[o + 4] = f; M[o + 5] = g; M[o + 6] = h; M[o + 7] = i; M[o + 8] = j;
-                float x = c.Rx[k], y = c.Ry[k], z = c.Rz[k];
-                c.Px[k] = a * x + b * y + d * z + tx; c.Py[k] = e * x + f * y + g * z + ty; c.Pz[k] = h * x + i * y + j * z + tz;
             }
         }
 
-        // The closest skin point that faces the wanted way, as a plane. False when there is none within `rings` cells.
+        // Fast dedicated rings=1 query (3x3x3 cells) using raw pointers (no Mono bounds checks).
+        unsafe bool SkinRing1(float x, float y, float z, float sx, float sy, float sz, out int hit, out float height)
+        {
+            hit = -1; height = 0f;
+            float fx = (x - minX) * InvCell; int ci = (int)fx; if (fx < ci) ci--;
+            int lgx = gx; if (ci < -1 || ci > lgx) return false;
+            float fy = (y - minY) * InvCell; int cj = (int)fy; if (fy < cj) cj--;
+            int lgy = gy; if (cj < -1 || cj > lgy) return false;
+            float fz = (z - minZ) * InvCell; int cl = (int)fz; if (fz < cl) cl--;
+            int lgz = gz; if (cl < -1 || cl > lgz) return false;
+            int i0 = ci > 0 ? ci - 1 : 0, i1 = ci + 1 < lgx ? ci + 1 : lgx - 1;
+            int j0 = cj > 0 ? cj - 1 : 0, j1 = cj + 1 < lgy ? cj + 1 : lgy - 1;
+            int l0 = cl > 0 ? cl - 1 : 0, l1 = cl + 1 < lgz ? cl + 1 : lgz - 1;
+            float best = 1e9f;
+            fixed (int* cs = cellStart)
+            fixed (float* gp = gridPts)
+            {
+                for (int i = i0; i <= i1; i++)
+                {
+                    int iBase = i * lgy;
+                    for (int j = j0; j <= j1; j++)
+                    {
+                        int row = (iBase + j) * lgz;
+                        int s = cs[row + l0], e = cs[row + l1 + 1];
+                        float* ptr = gp + s * 6;
+                        for (; s < e; s++, ptr += 6)
+                        {
+                            float dx = x - ptr[0], dy = y - ptr[1], dz = z - ptr[2], q = dx * dx + dy * dy + dz * dz;
+                            if (q >= best || ptr[3] * sx + ptr[4] * sy + ptr[5] * sz < -.15f) continue;
+                            best = q; hit = s;
+                        }
+                    }
+                }
+                if (hit < 0) return false;
+                float* hp = gp + hit * 6;
+                height = (x - hp[0]) * hp[3] + (y - hp[1]) * hp[4] + (z - hp[2]) * hp[5];
+                return true;
+            }
+        }
+
         bool Skin(float x, float y, float z, float sx, float sy, float sz, int rings, out int hit, out float height)
         {
-            hit = -1; height = 0; float best = 1e9f;
-            int ci = (int)Math.Floor((x - minX) / Cell), cj = (int)Math.Floor((y - minY) / Cell), cl = (int)Math.Floor((z - minZ) / Cell);
-            if (ci < -rings || cj < -rings || cl < -rings || ci >= gx + rings || cj >= gy + rings || cl >= gz + rings) return false;
-            int i0 = Math.Max(0, ci - rings), i1 = Math.Min(gx - 1, ci + rings), j0 = Math.Max(0, cj - rings), j1 = Math.Min(gy - 1, cj + rings), l0 = Math.Max(0, cl - rings), l1 = Math.Min(gz - 1, cl + rings);
-            for (int i = i0; i <= i1; i++) for (int j = j0; j <= j1; j++)
+            hit = -1; height = 0f; float best = 1e9f;
+            float fx = (x - minX) * InvCell; int ci = (int)fx; if (fx < ci) ci--;
+            float fy = (y - minY) * InvCell; int cj = (int)fy; if (fy < cj) cj--;
+            float fz = (z - minZ) * InvCell; int cl = (int)fz; if (fz < cl) cl--;
+            int lgx = gx, lgy = gy, lgz = gz;
+            if (ci < -rings || cj < -rings || cl < -rings || ci >= lgx + rings || cj >= lgy + rings || cl >= lgz + rings) return false;
+            int[] cs = cellStart;
+            float[] gp = gridPts;
+            if (rings == 2)
             {
-                int row = (i * gy + j) * gz;
-                for (int s = cellStart[row + l0], e = cellStart[row + l1 + 1]; s < e; s++)
+                int r1i0 = ci > 0 ? ci - 1 : 0, r1i1 = ci + 1 < lgx ? ci + 1 : lgx - 1;
+                int r1j0 = cj > 0 ? cj - 1 : 0, r1j1 = cj + 1 < lgy ? cj + 1 : lgy - 1;
+                int r1l0 = cl > 0 ? cl - 1 : 0, r1l1 = cl + 1 < lgz ? cl + 1 : lgz - 1;
+                if (r1i0 <= r1i1 && r1j0 <= r1j1 && r1l0 <= r1l1)
                 {
-                    int k = cellItems[s]; float dx = x - wx[k], dy = y - wy[k], dz = z - wz[k], q = dx * dx + dy * dy + dz * dz;
-                    if (q >= best || wnx[k] * sx + wny[k] * sy + wnz[k] * sz < -.15f) continue;
-                    best = q; hit = k;
+                    for (int i = r1i0; i <= r1i1; i++)
+                    {
+                        int iBase = i * lgy;
+                        for (int j = r1j0; j <= r1j1; j++)
+                        {
+                            int row = (iBase + j) * lgz;
+                            for (int s = cs[row + r1l0], e = cs[row + r1l1 + 1]; s < e; s++)
+                            {
+                                int p = s * 6;
+                                float dx = x - gp[p], dy = y - gp[p + 1], dz = z - gp[p + 2], q = dx * dx + dy * dy + dz * dz;
+                                if (q >= best || gp[p + 3] * sx + gp[p + 4] * sy + gp[p + 5] * sz < -.15f) continue;
+                                best = q; hit = s;
+                            }
+                        }
+                    }
+                    if (hit >= 0 && best <= CellSq)
+                    {
+                        int hp0 = hit * 6;
+                        height = (x - gp[hp0]) * gp[hp0 + 3] + (y - gp[hp0 + 1]) * gp[hp0 + 4] + (z - gp[hp0 + 2]) * gp[hp0 + 5];
+                        return true;
+                    }
+                }
+            }
+            int i0 = ci - rings; if (i0 < 0) i0 = 0;
+            int i1 = ci + rings; if (i1 >= lgx) i1 = lgx - 1;
+            int j0 = cj - rings; if (j0 < 0) j0 = 0;
+            int j1 = cj + rings; if (j1 >= lgy) j1 = lgy - 1;
+            int l0 = cl - rings; if (l0 < 0) l0 = 0;
+            int l1 = cl + rings; if (l1 >= lgz) l1 = lgz - 1;
+            for (int i = i0; i <= i1; i++)
+            {
+                int iBase = i * lgy;
+                for (int j = j0; j <= j1; j++)
+                {
+                    int row = (iBase + j) * lgz;
+                    for (int s = cs[row + l0], e = cs[row + l1 + 1]; s < e; s++)
+                    {
+                        int p = s * 6;
+                        float dx = x - gp[p], dy = y - gp[p + 1], dz = z - gp[p + 2], q = dx * dx + dy * dy + dz * dz;
+                        if (q >= best || gp[p + 3] * sx + gp[p + 4] * sy + gp[p + 5] * sz < -.15f) continue;
+                        best = q; hit = s;
+                    }
                 }
             }
             if (hit < 0) return false;
-            height = (x - wx[hit]) * wnx[hit] + (y - wy[hit]) * wny[hit] + (z - wz[hit]) * wnz[hit];
+            int hp = hit * 6;
+            height = (x - gp[hp]) * gp[hp + 3] + (y - gp[hp + 1]) * gp[hp + 4] + (z - gp[hp + 2]) * gp[hp + 5];
             return true;
         }
 
-        int Push(Cloth c, float margin, bool first)
+        unsafe int PushRange(Cloth c, int startIdx, int endIdx, float margin, bool first, out int underCount, out float deepest)
         {
-            int hits = 0; Matrix4x4 hip = bodySkin[pelvis];
-            for (int i = 0; i < c.Count; i++)
+            int hits = 0; underCount = 0; deepest = 0f;
+            if (startIdx >= endIdx) return 0;
+            int limbCount = limbs.Count;
+            float mnX = minX, mnY = minY, mnZ = minZ;
+            int lgx = gx, lgy = gy, lgz = gz;
+            float bMinX = mnX - Cell, bMinY = mnY - Cell, bMinZ = mnZ - Cell;
+            float bMaxX = maxX + Cell, bMaxY = maxY + Cell, bMaxZ = maxZ + Cell;
+            float oMinX = bMinX - .15f, oMinY = bMinY - .15f, oMinZ = bMinZ - .15f;
+            float oMaxX = bMaxX + .15f, oMaxY = bMaxY + .15f, oMaxZ = bMaxZ + .15f;
+            float h00 = hip00, h01 = hip01, h02 = hip02, h10 = hip10, h11 = hip11, h12 = hip12, h20 = hip20, h21 = hip21, h22 = hip22;
+            fixed (int* cs = cellStart)
+            fixed (float* gp = gridPts, Px = c.Px, Py = c.Py, Pz = c.Pz, Dx = c.Dx, Dy = c.Dy, Dz = c.Dz,
+                Wx = c.Wx, Wy = c.Wy, Wz = c.Wz, Ox = c.Ox, Oy = c.Oy, Oz = c.Oz,
+                Gap = c.Gap, Need = c.Need, High = c.High, Sx = c.Sx, Sy = c.Sy, Sz = c.Sz,
+                Nx = c.Nx, Ny = c.Ny, Nz = c.Nz, lx = c.LastPushX, ly = c.LastPushY, lz = c.LastPushZ,
+                lmx = c.LastMidX, lmy = c.LastMidY, lmz = c.LastMidZ)
+            fixed (bool* Held = c.Held, lastHit = c.LastHit, ptChanged = c.PtChanged)
             {
-                float x = c.Px[i] + c.Dx[i], y = c.Py[i] + c.Dy[i], z = c.Pz[i] + c.Dz[i], gap = margin + c.Gap[i];
-                c.Need[i] = 0; c.Held[i] = false; c.High[i] = 1e9f;
-                // Which limb is it at, and is it deeper than the skin search can see?
-                Limb at = null; float close = 1.5f, axisX = 0, axisY = 0, axisZ = 0, rx = 0, ry = 0, rz = 0, thick = 0;
-                for (int l = 0; l < limbs.Count; l++)
+                for (int i = startIdx; i < endIdx; i++)
                 {
-                    Limb m = limbs[l]; float dx = x - m.Pa.x, dy = y - m.Pa.y, dz = z - m.Pa.z, t = (dx * m.Axis.x + dy * m.Axis.y + dz * m.Axis.z) / m.LengthSq;
-                    if (t < (m.Hip ? 0 : -.14f) || t > 1.14f) continue;
-                    dx -= m.Axis.x * t; dy -= m.Axis.y * t; dz -= m.Axis.z * t;
-                    float radius = m.Radius[Math.Max(0, Math.Min(7, (int)(t * 8)))], d = (float)Math.Sqrt(dx * dx + dy * dy + dz * dz) / radius;
-                    if (d >= close) continue;
-                    close = d; at = m; rx = dx; ry = dy; rz = dz; thick = radius; axisX = x - dx; axisY = y - dy; axisZ = z - dz;
+                    float x = Px[i] + Dx[i], y = Py[i] + Dy[i], z = Pz[i] + Dz[i];
+                    if (!first && !lastHit[i] && x == lx[i] && y == ly[i] && z == lz[i])
+                    {
+                        Wx[i] = x; Wy[i] = y; Wz[i] = z;
+                        ptChanged[i] = (x != lmx[i] || y != lmy[i] || z != lmz[i]);
+                        lmx[i] = x; lmy[i] = y; lmz[i] = z;
+                        continue;
+                    }
+                    lx[i] = x; ly[i] = y; lz[i] = z; lastHit[i] = false;
+                    float gap = margin + Gap[i];
+                    Need[i] = 0f; Held[i] = false; High[i] = 1e9f;
+                    Limb at = null; float close = 1.5f, axisX = 0, axisY = 0, axisZ = 0, rx = 0, ry = 0, rz = 0, thick = 0;
+                    for (int l = 0; l < limbCount; l++)
+                    {
+                        Limb m = limbs[l];
+                        float dx = x - m.Pax, dy = y - m.Pay, dz = z - m.Paz;
+                        float t = (dx * m.Ax + dy * m.Ay + dz * m.Az) * m.InvLengthSq;
+                        if (t < (m.Hip ? 0f : -.14f) || t > 1.14f) continue;
+                        dx -= m.Ax * t; dy -= m.Ay * t; dz -= m.Az * t;
+                        int slice = (int)(t * 8f); if (slice < 0) slice = 0; else if (slice > 7) slice = 7;
+                        float radius = m.Radius[slice];
+                        float dSq = dx * dx + dy * dy + dz * dz;
+                        float limit = close * radius;
+                        if (dSq >= limit * limit) continue;
+                        close = (float)Math.Sqrt(dSq) / radius; at = m; rx = dx; ry = dy; rz = dz; thick = radius; axisX = x - dx; axisY = y - dy; axisZ = z - dz;
+                    }
+                    if (at == null && (x < oMinX || x > oMaxX || y < oMinY || y > oMaxY || z < oMinZ || z > oMaxZ))
+                    {
+                        Wx[i] = x; Wy[i] = y; Wz[i] = z;
+                        ptChanged[i] = first || (x != lmx[i] || y != lmy[i] || z != lmz[i]);
+                        lmx[i] = x; lmy[i] = y; lmz[i] = z;
+                        continue;
+                    }
+                    float ox = Ox[i], oy = Oy[i], oz = Oz[i], sx, sy, sz;
+                    if (at != null)
+                    {
+                        sx = at.S00 * ox + at.S01 * oy + at.S02 * oz;
+                        sy = at.S10 * ox + at.S11 * oy + at.S12 * oz;
+                        sz = at.S20 * ox + at.S21 * oy + at.S22 * oz;
+                        float along = (sx * at.Ax + sy * at.Ay + sz * at.Az) * at.InvLengthSq;
+                        sx -= at.Ax * along; sy -= at.Ay * along; sz -= at.Az * along;
+                    }
+                    else
+                    {
+                        sx = h00 * ox + h01 * oy + h02 * oz;
+                        sy = h10 * ox + h11 * oy + h12 * oz;
+                        sz = h20 * ox + h21 * oy + h22 * oz;
+                    }
+                    float sLenSq = sx * sx + sy * sy + sz * sz;
+                    if (sLenSq < 1e-10f)
+                    {
+                        Wx[i] = x; Wy[i] = y; Wz[i] = z;
+                        ptChanged[i] = first || (x != lmx[i] || y != lmy[i] || z != lmz[i]);
+                        lmx[i] = x; lmy[i] = y; lmz[i] = z;
+                        continue;
+                    }
+                    float invSL = 1f / (float)Math.Sqrt(sLenSq); sx *= invSL; sy *= invSL; sz *= invSL;
+                    Sx[i] = sx; Sy[i] = sy; Sz[i] = sz;
+                    if (at == null && (x < bMinX || x > bMaxX || y < bMinY || y > bMaxY || z < bMinZ || z > bMaxZ))
+                    {
+                        Wx[i] = x; Wy[i] = y; Wz[i] = z;
+                        ptChanged[i] = first || (x != lmx[i] || y != lmy[i] || z != lmz[i]);
+                        lmx[i] = x; lmy[i] = y; lmz[i] = z;
+                        continue;
+                    }
+                    // Inlined SkinRing1 using raw pointers.
+                    int hit = -1; float height = 0f; bool found = false;
+                    float fx = (x - mnX) * InvCell; int ci = (int)fx; if (fx < ci) ci--;
+                    if (ci >= -1 && ci <= lgx)
+                    {
+                        float fy = (y - mnY) * InvCell; int cj = (int)fy; if (fy < cj) cj--;
+                        if (cj >= -1 && cj <= lgy)
+                        {
+                            float fz = (z - mnZ) * InvCell; int cl = (int)fz; if (fz < cl) cl--;
+                            if (cl >= -1 && cl <= lgz)
+                            {
+                                int i0 = ci > 0 ? ci - 1 : 0, i1 = ci + 1 < lgx ? ci + 1 : lgx - 1;
+                                int j0 = cj > 0 ? cj - 1 : 0, j1 = cj + 1 < lgy ? cj + 1 : lgy - 1;
+                                int l0 = cl > 0 ? cl - 1 : 0, l1 = cl + 1 < lgz ? cl + 1 : lgz - 1;
+                                float best = 1e9f;
+                                for (int ii = i0; ii <= i1; ii++)
+                                {
+                                    int iBase = ii * lgy;
+                                    for (int jj = j0; jj <= j1; jj++)
+                                    {
+                                        int row = (iBase + jj) * lgz;
+                                        int s = cs[row + l0], e = cs[row + l1 + 1];
+                                        float* ptr = gp + s * 6;
+                                        for (; s < e; s++, ptr += 6)
+                                        {
+                                            float dx = x - ptr[0], dy = y - ptr[1], dz = z - ptr[2], q = dx * dx + dy * dy + dz * dz;
+                                            if (q >= best || ptr[3] * sx + ptr[4] * sy + ptr[5] * sz < -.15f) continue;
+                                            best = q; hit = s;
+                                        }
+                                    }
+                                }
+                                if (hit >= 0)
+                                {
+                                    float* hp0 = gp + hit * 6;
+                                    height = (x - hp0[0]) * hp0[3] + (y - hp0[1]) * hp0[4] + (z - hp0[2]) * hp0[5];
+                                    found = true;
+                                }
+                            }
+                        }
+                    }
+                    if (!found && at != null && close < 1f) found = Skin(x, y, z, sx, sy, sz, 3, out hit, out height);
+                    if (found) High[i] = height;
+                    float gone = 0f, nx = 0f, ny = 0f, nz = 0f;
+                    bool skipHeld = false;
+                    if (at != null && close < 1f && (!found || height < -Cell))
+                    {
+                        float d = close * thick, ux = d > 1e-6f ? rx / d : sx, uy = d > 1e-6f ? ry / d : sy, uz = d > 1e-6f ? rz / d : sz, dot = ux * sx + uy * sy + uz * sz;
+                        if (dot < 0) { ux -= 2 * dot * sx; uy -= 2 * dot * sy; uz -= 2 * dot * sz; }
+                        float blend = close < 1f ? close : 1f; float ob = 1f - blend;
+                        ux = ux * blend + sx * ob; uy = uy * blend + sy * ob; uz = uz * blend + sz * ob;
+                        float ulSq = ux * ux + uy * uy + uz * uz;
+                        if (ulSq < 1e-10f) { ux = sx; uy = sy; uz = sz; } else { float invU = 1f / (float)Math.Sqrt(ulSq); ux *= invU; uy *= invU; uz *= invU; }
+                        float qx = axisX + ux * thick, qy = axisY + uy * thick, qz = axisZ + uz * thick;
+                        if (Skin(qx, qy, qz, ux, uy, uz, 2, out hit, out height)) { float back = gap - height; float* hp2 = gp + hit * 6; qx += hp2[3] * back; qy += hp2[4] * back; qz += hp2[5] * back; }
+                        nx = qx - x; ny = qy - y; nz = qz - z;
+                        float gSq = nx * nx + ny * ny + nz * nz;
+                        if (gSq < 1e-12f) skipHeld = true;
+                        else { gone = (float)Math.Sqrt(gSq); float invG = 1f / gone; nx *= invG; ny *= invG; nz *= invG; }
+                    }
+                    else if (found && height < gap && height > -Reach)
+                    {
+                        float* hp = gp + hit * 6;
+                        float ex = x - hp[0], ey = y - hp[1], ez = z - hp[2];
+                        if (ex * ex + ey * ey + ez * ez - height * height > CellSq) skipHeld = true;
+                        else { gone = gap - height; nx = hp[3]; ny = hp[4]; nz = hp[5]; }
+                    }
+                    if (gone <= 1e-5f)
+                    {
+                        if (!skipHeld && found && height < Reach) { float* hp = gp + hit * 6; Held[i] = true; float hnx = hp[3], hny = hp[4], hnz = hp[5]; Nx[i] = hnx; Ny[i] = hny; Nz[i] = hnz; Need[i] = Dx[i] * hnx + Dy[i] * hny + Dz[i] * hnz - (height - gap); }
+                        Wx[i] = x; Wy[i] = y; Wz[i] = z;
+                        ptChanged[i] = first || (x != lmx[i] || y != lmy[i] || z != lmz[i]);
+                        lmx[i] = x; lmy[i] = y; lmz[i] = z;
+                        continue;
+                    }
+                    if (first && gone > gap + .001f) { underCount++; float dep = gone - gap; if (dep > deepest) deepest = dep; }
+                    float ndx = Dx[i] + nx * gone, ndy = Dy[i] + ny * gone, ndz = Dz[i] + nz * gone;
+                    Nx[i] = nx; Ny[i] = ny; Nz[i] = nz; Dx[i] = ndx; Dy[i] = ndy; Dz[i] = ndz;
+                    Need[i] = ndx * nx + ndy * ny + ndz * nz; Held[i] = true; lastHit[i] = true; hits++;
+                    float wxn = Px[i] + ndx, wyn = Py[i] + ndy, wzn = Pz[i] + ndz;
+                    Wx[i] = wxn; Wy[i] = wyn; Wz[i] = wzn;
+                    ptChanged[i] = true;
+                    lmx[i] = wxn; lmy[i] = wyn; lmz[i] = wzn;
                 }
-                // The side this cloth belongs on: outward from the garment when standing, carried along by the limb.
-                float sx, sy, sz; if (!Outward(c, i, at, at != null ? at.Skin : hip, out sx, out sy, out sz)) continue;
-                c.Sx[i] = sx; c.Sy[i] = sy; c.Sz[i] = sz;
-                int hit; float height; float gone = 0, nx = 0, ny = 0, nz = 0; bool found = Skin(x, y, z, sx, sy, sz, 1, out hit, out height);
-                // The limb radius is the widest of its slice, so "closer than that" can still be well outside the skin: look further before calling it deep.
-                if (!found && at != null && close < 1f) found = Skin(x, y, z, sx, sy, sz, 3, out hit, out height);
-                if (found) c.High[i] = height;
-                if (at != null && close < 1f && (!found || height < -Cell))
-                {
-                    // Deep in the limb: go out on the right side along the limb's own radial, then settle on the skin there.
-                    float d = close * thick, ux = d > 1e-6f ? rx / d : sx, uy = d > 1e-6f ? ry / d : sy, uz = d > 1e-6f ? rz / d : sz, dot = ux * sx + uy * sy + uz * sz;
-                    if (dot < 0) { ux -= 2 * dot * sx; uy -= 2 * dot * sy; uz -= 2 * dot * sz; }
-                    float blend = Math.Min(1f, close); ux = ux * blend + sx * (1 - blend); uy = uy * blend + sy * (1 - blend); uz = uz * blend + sz * (1 - blend);
-                    float ul = (float)Math.Sqrt(ux * ux + uy * uy + uz * uz); if (ul < 1e-5f) { ux = sx; uy = sy; uz = sz; ul = 1; } ux /= ul; uy /= ul; uz /= ul;
-                    float qx = axisX + ux * thick, qy = axisY + uy * thick, qz = axisZ + uz * thick;
-                    if (Skin(qx, qy, qz, ux, uy, uz, 2, out hit, out height)) { float back = gap - height; qx += wnx[hit] * back; qy += wny[hit] * back; qz += wnz[hit] * back; }
-                    nx = qx - x; ny = qy - y; nz = qz - z; gone = (float)Math.Sqrt(nx * nx + ny * ny + nz * nz); if (gone < 1e-6f) continue; nx /= gone; ny /= gone; nz /= gone;
-                }
-                else if (found && height < gap && height > -Reach)
-                {
-                    float ex = x - wx[hit], ey = y - wy[hit], ez = z - wz[hit], side = ex * ex + ey * ey + ez * ez - height * height;
-                    if (side > Cell * Cell) continue;   // past the edge of the skin it was compared with
-                    gone = gap - height; nx = wnx[hit]; ny = wny[hit]; nz = wnz[hit];
-                }
-                if (gone <= 1e-5f)
-                {
-                    // Outside, and it stays outside: the spreading may bring it down to the skin but not into it.
-                    if (found && height < Reach) { c.Held[i] = true; c.Nx[i] = wnx[hit]; c.Ny[i] = wny[hit]; c.Nz[i] = wnz[hit]; c.Need[i] = c.Dx[i] * c.Nx[i] + c.Dy[i] * c.Ny[i] + c.Dz[i] * c.Nz[i] - (height - gap); }
-                    continue;
-                }
-                if (first) { if (gone > gap + .001f) { Under++; if (gone - gap > Deepest) Deepest = gone - gap; } }
-                c.Nx[i] = nx; c.Ny[i] = ny; c.Nz[i] = nz; c.Dx[i] += nx * gone; c.Dy[i] += ny * gone; c.Dz[i] += nz * gone;
-                c.Need[i] = c.Dx[i] * nx + c.Dy[i] * ny + c.Dz[i] * nz; c.Held[i] = true; hits++;
             }
             return hits;
         }
 
-        // Spread the move over the cloth around it. A point that has to move keeps at least the move it needs.
-        static void Smooth(Cloth c, int rounds)
+        static unsafe void SmoothRange(Cloth c, int startIdx, int endIdx)
         {
-            int[] start = c.Start, near = c.Near;
-            for (int r = 0; r < rounds; r++)
+            if (startIdx >= endIdx) return;
+            fixed (int* start = c.Start, near = c.Near)
+            fixed (float* invDeg = c.InvDeg, Need = c.Need, Nx = c.Nx, Ny = c.Ny, Nz = c.Nz,
+                dx = c.Dx, dy = c.Dy, dz = c.Dz, tx = c.Tx, ty = c.Ty, tz = c.Tz)
+            fixed (bool* Held = c.Held)
             {
-                for (int i = 0; i < c.Count; i++)
+                for (int i = startIdx; i < endIdx; i++)
                 {
                     int s = start[i], e = start[i + 1];
-                    if (s == e) { c.Tx[i] = c.Dx[i]; c.Ty[i] = c.Dy[i]; c.Tz[i] = c.Dz[i]; continue; }
-                    float x = 0, y = 0, z = 0; for (int k = s; k < e; k++) { int j = near[k]; x += c.Dx[j]; y += c.Dy[j]; z += c.Dz[j]; }
-                    float f = .6f / (e - s); x = c.Dx[i] * .4f + x * f; y = c.Dy[i] * .4f + y * f; z = c.Dz[i] * .4f + z * f;
-                    if (c.Held[i])
+                    if (s == e) { tx[i] = dx[i]; ty[i] = dy[i]; tz[i] = dz[i]; continue; }
+                    float x = 0f, y = 0f, z = 0f;
+                    for (int k = s; k < e; k++) { int j = near[k]; x += dx[j]; y += dy[j]; z += dz[j]; }
+                    float f = invDeg[i];
+                    x = dx[i] * .4f + x * f; y = dy[i] * .4f + y * f; z = dz[i] * .4f + z * f;
+                    if (Held[i])
                     {
-                        float lack = c.Need[i] - (x * c.Nx[i] + y * c.Ny[i] + z * c.Nz[i]);
-                        if (lack > 0) { x += c.Nx[i] * lack; y += c.Ny[i] * lack; z += c.Nz[i] * lack; }
+                        float nx = Nx[i], ny = Ny[i], nz = Nz[i];
+                        float lack = Need[i] - (x * nx + y * ny + z * nz);
+                        if (lack > 0f) { x += nx * lack; y += ny * lack; z += nz * lack; }
                     }
-                    c.Tx[i] = x; c.Ty[i] = y; c.Tz[i] = z;
+                    tx[i] = x; ty[i] = y; tz[i] = z;
                 }
-                float[] q = c.Dx; c.Dx = c.Tx; c.Tx = q; q = c.Dy; c.Dy = c.Ty; c.Ty = q; q = c.Dz; c.Dz = c.Tz; c.Tz = q;
             }
         }
 
-        // World move back into bind space through the inverse of each point's own skin matrix.
-        static void Write(Cloth c, bool any)
+        static void SwapDisp(Cloth c)
         {
-            if (!any && !c.Moved) return;
-            for (int k = 0; k < c.Count; k++)
+            float[] q = c.Dx; c.Dx = c.Tx; c.Tx = q;
+            q = c.Dy; c.Dy = c.Ty; c.Ty = q;
+            q = c.Dz; c.Dz = c.Tz; c.Tz = q;
+        }
+
+        static void WriteMath(Cloth c, bool any)
+        {
+            if (!any && !c.Moved) { c.NeedUpload = false; return; }
+            float[] Dx = c.Dx, Dy = c.Dy, Dz = c.Dz, Tx = c.Tx, Ty = c.Ty, Tz = c.Tz, M = c.M;
+            int count = c.Count;
+            for (int k = 0; k < count; k++)
             {
-                float x = c.Dx[k], y = c.Dy[k], z = c.Dz[k];
-                if (x * x + y * y + z * z < 1e-12f) { c.Tx[k] = c.Ty[k] = c.Tz[k] = 0; continue; }
-                int o = k * 9; float[] M = c.M; float a = M[o], b = M[o + 1], d = M[o + 2], e = M[o + 3], f = M[o + 4], g = M[o + 5], h = M[o + 6], i = M[o + 7], j = M[o + 8];
+                float x = Dx[k], y = Dy[k], z = Dz[k];
+                if (x * x + y * y + z * z < 1e-12f) { Tx[k] = Ty[k] = Tz[k] = 0f; continue; }
+                int o = k * 9; float a = M[o], b = M[o + 1], d = M[o + 2], e = M[o + 3], f = M[o + 4], g = M[o + 5], h = M[o + 6], i = M[o + 7], j = M[o + 8];
                 float A = f * j - g * i, B = g * h - e * j, C = e * i - f * h, det = a * A + b * B + d * C;
-                if (Math.Abs(det) < 1e-9f) { c.Tx[k] = c.Ty[k] = c.Tz[k] = 0; continue; }
-                det = 1 / det;
-                c.Tx[k] = (A * x + (d * i - b * j) * y + (b * g - d * f) * z) * det;
-                c.Ty[k] = (B * x + (a * j - d * h) * y + (d * e - a * g) * z) * det;
-                c.Tz[k] = (C * x + (b * h - a * i) * y + (a * f - b * e) * z) * det;
+                if (det > -1e-9f && det < 1e-9f) { Tx[k] = Ty[k] = Tz[k] = 0f; continue; }
+                det = 1f / det;
+                Tx[k] = (A * x + (d * i - b * j) * y + (b * g - d * f) * z) * det;
+                Ty[k] = (B * x + (a * j - d * h) * y + (d * e - a * g) * z) * det;
+                Tz[k] = (C * x + (b * h - a * i) * y + (a * f - b * e) * z) * det;
             }
-            for (int v = 0; v < c.Rest.Length; v++)
+            Vector3[] rest = c.Rest, output = c.Output;
+            int[] pointOf = c.PointOf;
+            for (int v = 0; v < rest.Length; v++)
             {
-                int p = c.PointOf[v]; if (p < 0) continue;
-                Vector3 r = c.Rest[v]; r.x += c.Tx[p]; r.y += c.Ty[p]; r.z += c.Tz[p]; c.Output[v] = r;
+                int p = pointOf[v]; if (p < 0) continue;
+                Vector3 r = rest[v]; r.x += Tx[p]; r.y += Ty[p]; r.z += Tz[p]; output[v] = r;
             }
-            c.Copy.vertices = c.Output; c.Moved = any;
-            float[] q = c.Hx; c.Hx = c.Tx; c.Tx = q; q = c.Hy; c.Hy = c.Ty; c.Ty = q; q = c.Hz; c.Hz = c.Tz; c.Tz = q;
+            c.NeedUpload = true; c.Moved = any;
+            float[] q = c.Hx; c.Hx = Tx; c.Tx = q; q = c.Hy; c.Hy = Ty; c.Ty = q; q = c.Hz; c.Hz = Tz; c.Tz = q;
         }
 
         public void Dispose()
         {
             foreach (Cloth c in cloths)
             {
+                if (c.NativeHandle != IntPtr.Zero) { NativeAccel.ClothDestroy(c.NativeHandle); c.NativeHandle = IntPtr.Zero; }
+                if (c.PinWorld.IsAllocated) c.PinWorld.Free();
+                if (c.PinWorldIdx.IsAllocated) c.PinWorldIdx.Free();
+                if (c.PinOutput.IsAllocated) c.PinOutput.Free();
                 if (c.Renderer != null && c.Renderer.sharedMesh == c.Copy) c.Renderer.sharedMesh = c.Original;
                 if (c.Copy != null) { Source.Remove(c.Copy); UnityEngine.Object.Destroy(c.Copy); }
             }
             cloths.Clear();
+            if (nativeBody != IntPtr.Zero) { NativeAccel.BodyDestroy(nativeBody); nativeBody = IntPtr.Zero; }
         }
     }
 }

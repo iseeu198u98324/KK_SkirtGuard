@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using UnityEngine;
 using SkirtGuard.Core;
+#if COM3D2
+using ChaControl = TBody;
+#endif
 
 namespace SkirtGuard
 {
@@ -38,6 +41,44 @@ namespace SkirtGuard
         Capsule[] drapeCaps = new Capsule[0];
         bool draped;
         const float HeldThreshold = .0005f;
+        readonly Dictionary<DynamicBoneCollider, CachedCollider> colliderCache = new Dictionary<DynamicBoneCollider, CachedCollider>(RefComparer<DynamicBoneCollider>.Instance);
+        readonly Dictionary<DynamicBoneCollider, Transform> colliderTransforms = new Dictionary<DynamicBoneCollider, Transform>(RefComparer<DynamicBoneCollider>.Instance);
+        readonly Dictionary<Transform, Matrix4x4> parentMatrixCache = new Dictionary<Transform, Matrix4x4>(RefComparer<Transform>.Instance);
+        readonly Dictionary<Transform, CachedObjTransform> objTransformCache = new Dictionary<Transform, CachedObjTransform>(RefComparer<Transform>.Instance);
+        Transform[] sideFrames = new Transform[0];
+        Quaternion[] sideFrameRots = new Quaternion[0];
+        int[] sideFrameIndex = new int[0];
+        readonly Dictionary<Transform, Quaternion> sideFrameCache = new Dictionary<Transform, Quaternion>(RefComparer<Transform>.Instance);
+        struct ActiveCap
+        {
+            public int Index;
+            public float Ax, Ay, Az, Dx, Dy, Dz, DSq;
+            public float MinX, MaxX, MinY, MaxY, MinZ, MaxZ, RadiusPlusMargin;
+            public V3 A, B;
+        }
+        ActiveCap[] drawnCaps = new ActiveCap[0];
+        int drawnCapCount;
+        // Pending per-frame state shared between PrepareStep (main thread), ComputeStep (worker), ApplyStep (main thread).
+        float pendingMargin, pendingStrength, pendingDeltaTime;
+        int pendingSteps;
+        bool pendingReset, pendingApply;
+        internal bool PendingNative;
+        internal IntPtr NativeHandle { get { return nativeGarment; } }
+        IntPtr nativeGarment;
+        bool nativeSynced;
+        SgChainFrame[] natChains = new SgChainFrame[0];
+        SgNodeFrame[] natNodes = new SgNodeFrame[0];
+        SgCapsuleIn[] natDrapeCaps = new SgCapsuleIn[0];
+        SgCapsuleIn[] natTorsoCaps = new SgCapsuleIn[0];
+        SgCapsuleIn[] natSyncCaps = new SgCapsuleIn[0];
+        SgBodyCollider[] natBodyCols = new SgBodyCollider[128];
+        byte[] natHeld = new byte[0];
+        byte[] natHasLast = new byte[0];
+        float[] natOutPos = new float[0];
+        float[] natOutPrev = new float[0];
+#if COM3D2
+        readonly Calm calm = new Calm();
+#endif
         // Live jitter reading for the panel: frame-to-frame shake of the bones
         // relative to their chain roots, smoothed.
         public float JitterMm;
@@ -130,8 +171,13 @@ namespace SkirtGuard
             HashSet<int> seenTorso = new HashSet<int>();
             foreach (BoneAdapter bone in bones)
             {
+#if COM3D2
+                DynamicBone db = bone.Component as DynamicBone;
+                List<DynamicBoneColliderBase> list = db != null ? db.m_Colliders : null;
+#else
                 DynamicBone db = bone.Component as DynamicBone; DynamicBone_Ver01 db1 = bone.Component as DynamicBone_Ver01;
                 List<DynamicBoneCollider> list = db != null ? db.m_Colliders : db1 != null ? db1.m_Colliders : null;
+#endif
                 if (list == null) continue;
                 foreach (DynamicBoneCollider c in list)
                 {
@@ -175,9 +221,91 @@ namespace SkirtGuard
             }
             int[] selectedSides=SideSelection.Nearest(sideNodes.ToArray(),sideGroups.ToArray(),sideDistances.ToArray());
             Solver.Sides=new Side[selectedSides.Length];localSides=new Vector3[selectedSides.Length];
-            for(int i=0;i<selectedSides.Length;i++){Solver.Sides[i]=sideCandidates[selectedSides[i]];localSides[i]=localCandidates[selectedSides[i]];}
+            List<Transform> uniqueFrames = new List<Transform>(8);
+            Dictionary<Transform, int> frameToIdx = new Dictionary<Transform, int>(RefComparer<Transform>.Instance);
+            sideFrameIndex = new int[selectedSides.Length];
+            for(int i=0;i<selectedSides.Length;i++)
+            {
+                Solver.Sides[i]=sideCandidates[selectedSides[i]];
+                localSides[i]=localCandidates[selectedSides[i]];
+                Transform frame = Colliders[Solver.Sides[i].Collider].Frame;
+                if (frame != null)
+                {
+                    int fi;
+                    if (!frameToIdx.TryGetValue(frame, out fi)) { fi = uniqueFrames.Count; frameToIdx[frame] = fi; uniqueFrames.Add(frame); }
+                    sideFrameIndex[i] = fi;
+                }
+                else sideFrameIndex[i] = -1;
+            }
+            sideFrames = uniqueFrames.ToArray();
+            sideFrameRots = new Quaternion[sideFrames.Length];
             surface=new SkinnedSurface(cc,bones,Solver);
             lastPosition = characterRoot.position; lastRotation = characterRoot.rotation; lastScale = characterRoot.lossyScale;
+            // Garment physics stays on the verbatim 0.6.0 C# Core solver (parallelized via WorkPool)
+            // so contact trajectories match 0.6.0 bit-for-bit without cross-runtime ULP drift.
+            // ClothPass (the heavy vertex skinning, spatial grid, and smoothing pass) uses native AVX2.
+        }
+        void InitNative()
+        {
+            if (!NativeAccel.Available || Solver.Nodes.Length == 0) return;
+            int n = Solver.Nodes.Length;
+            int[] localParents = new int[n];
+            byte[] surf = new byte[n];
+            byte[] hasT = new byte[n];
+            for (int i = 0; i < n; i++) surf[i] = surfaceNodes[i] ? (byte)1 : (byte)0;
+            SgChainStatic[] chStat = new SgChainStatic[Bones.Count];
+            for (int ci = 0; ci < Bones.Count; ci++)
+            {
+                BoneAdapter b = Bones[ci];
+                chStat[ci] = new SgChainStatic
+                {
+                    Offset = b.Offset,
+                    Count = b.Particles.Length,
+                    RootParentDirect = b.RootParentDirect ? (byte)1 : (byte)0,
+                    RootIsTransform0 = (b.Particles.Length > 0 && object.ReferenceEquals(b.Transforms[0], b.Root)) ? (byte)1 : (byte)0
+                };
+                for (int i = 0; i < b.Particles.Length; i++)
+                {
+                    localParents[b.Offset + i] = b.Parents[i];
+                    hasT[b.Offset + i] = b.Transforms[i] != null ? (byte)1 : (byte)0;
+                }
+            }
+            SgLink[] lks = new SgLink[Solver.Links.Length];
+            for (int i = 0; i < lks.Length; i++)
+            {
+                Link l = Solver.Links[i];
+                lks[i] = new SgLink { A = l.A, B = l.B, Strength = l.Strength, Rest = l.Rest, Bending = l.Bending ? (byte)1 : (byte)0, TensionOnly = l.TensionOnly ? (byte)1 : (byte)0 };
+            }
+            SgPanel[] pans = new SgPanel[Solver.Panels.Length];
+            for (int i = 0; i < pans.Length; i++) pans[i] = new SgPanel { A = Solver.Panels[i].A, B = Solver.Panels[i].B, C = Solver.Panels[i].C };
+            SgHem[] hems = new SgHem[Solver.HemRing.Length];
+            for (int i = 0; i < hems.Length; i++) hems[i] = new SgHem { Node = Solver.HemRing[i].Node, Left = Solver.HemRing[i].Left, Right = Solver.HemRing[i].Right };
+            SgSideStatic[] sides = new SgSideStatic[Solver.Sides.Length];
+            for (int i = 0; i < sides.Length; i++)
+            {
+                Side s = Solver.Sides[i]; Vector3 ls = localSides[i];
+                sides[i] = new SgSideStatic { Node = s.Node, Collider = s.Collider, FrameIdx = sideFrameIndex[i], Lx = ls.x, Ly = ls.y, Lz = ls.z };
+            }
+            byte[] isNat = new byte[Colliders.Count];
+            byte[] isLoc = new byte[Colliders.Count];
+            for (int c = 0; c < Colliders.Count; c++)
+            {
+                isNat[c] = !object.ReferenceEquals(Colliders[c].Native, null) ? (byte)1 : (byte)0;
+                isLoc[c] = Colliders[c].LocalPatch ? (byte)1 : (byte)0;
+            }
+            nativeGarment = NativeAccel.GarmentCreate(Solver.Parents, localParents, rootOf, surf, hasT, lks, pans, hems, sides, isNat, isLoc, chStat);
+            if (nativeGarment != IntPtr.Zero)
+            {
+                natChains = new SgChainFrame[Bones.Count];
+                natNodes = new SgNodeFrame[n];
+                natDrapeCaps = new SgCapsuleIn[Colliders.Count];
+                natSyncCaps = new SgCapsuleIn[Colliders.Count];
+                natHeld = new byte[n];
+                natHasLast = new byte[Colliders.Count];
+                natOutPos = new float[n * 3];
+                natOutPrev = new float[n * 3];
+                nativeSynced = false;
+            }
         }
         static int Last(BoneAdapter a) { return a.Offset + a.Particles.Length - 1; }
         static bool Linear(BoneAdapter a)
@@ -191,68 +319,342 @@ namespace SkirtGuard
         void AddLink(List<Link> links, int a, int b, float strength)
         { links.Add(new Link { A = a, B = b, Length = (Solver.Nodes[a].Reference - Solver.Nodes[b].Reference).Length, Strength = strength }); }
         public void RequestRecovery() { forceReset = true; }
-        public void Step(float margin, float strength)
+        public bool PrepareStep(float margin, float strength, float deltaTime, bool alreadyValid, int frame)
         {
+            pendingApply = false;
+            PendingNative = false;
             ApplyTuning();
-            bool teleported = (characterRoot.position - lastPosition).sqrMagnitude > 0.25f || Quaternion.Angle(characterRoot.rotation, lastRotation) > 75 || (characterRoot.lossyScale - lastScale).sqrMagnitude > 0.0025f;
+            Vector3 rootPos = characterRoot.position, rootScale = characterRoot.lossyScale;
+            Quaternion rootRot = characterRoot.rotation;
+            bool teleported = (rootPos - lastPosition).sqrMagnitude > 0.25f || Quaternion.Angle(rootRot, lastRotation) > 75f || (rootScale - lastScale).sqrMagnitude > 0.0025f;
             bool reset = forceReset || teleported;
-            lastPosition = characterRoot.position; lastRotation = characterRoot.rotation; lastScale = characterRoot.lossyScale;
+            lastPosition = rootPos; lastRotation = rootRot; lastScale = rootScale;
             bool active = false;
-            foreach (BoneAdapter b in Bones) active |= b.Prepare();
+            objTransformCache.Clear();
+            int boneCount = Bones.Count;
+            for (int i = 0; i < boneCount; i++) active |= Bones[i].Prepare(objTransformCache, alreadyValid, frame);
             if (!active)
             {
-                foreach (BoneAdapter b in Bones) b.Read(Solver.Nodes);
+                for (int i = 0; i < boneCount; i++) Bones[i].Read(Solver.Nodes);
                 for (int i = 0; i < Colliders.Count; i++) Solver.Colliders[i] = Colliders[i].Sample(true);
-                return;
+                return false;
             }
-            int steps = Substeps(Time.deltaTime);
+            int steps = Substeps(deltaTime);
             if (reset && steps == 0) steps = 1;
             if (steps == 0)
             {
-                foreach (BoneAdapter b in Bones) if (b.Simulated) { b.Carry(); b.Accessor.Apply(b.Component); }
+                for (int i = 0; i < boneCount; i++) if (Bones[i].Simulated) { Bones[i].Carry(); Bones[i].Accessor.Apply(Bones[i].Component); }
                 ClearDrawn();
-                return;
+                return false;
             }
-            if (heldNodes.Length != Solver.Nodes.Length) heldNodes = new bool[Solver.Nodes.Length];
-            // The body does not move between the steps of one frame, so the
-            // draped rest pose is laid once and serves all of them.
+            // Cache per-frame transforms, references, and colliders once on the main thread.
+            colliderCache.Clear();
+            parentMatrixCache.Clear();
+            bool allPortable = true;
+            for (int i = 0; i < boneCount; i++)
+            {
+                Bones[i].CacheFrame(colliderCache, colliderTransforms, parentMatrixCache);
+                if (!Bones[i].Portable) allPortable = false;
+            }
+            int n = Solver.Nodes.Length;
+            if (heldNodes.Length != n) heldNodes = new bool[n];
+            if (restPose.Length != n) { restPose = new V3[n]; drapedPose = new V3[n]; nodeRadius = new float[n]; }
+            int colCount = Colliders.Count;
+            if (drapeCaps.Length != colCount) drapeCaps = new Capsule[colCount];
+            bool needSurfaceCaps = Solver.UseSurfaceExtra;
+            for (int c = 0; c < colCount; c++)
+            {
+                ColliderBinding cb = Colliders[c];
+                if (!needSurfaceCaps && cb.LocalPatch) { drapeCaps[c] = new Capsule(); continue; }
+                DynamicBoneCollider nat = cb.Native;
+                if (!object.ReferenceEquals(nat, null))
+                {
+                    CachedCollider entry;
+                    if (!colliderCache.TryGetValue(nat, out entry))
+                    {
+                        if (nat != null) entry = BoneAdapter.SampleDynamicCollider(nat, colliderTransforms);
+                        colliderCache[nat] = entry;
+                    }
+                    if (entry.State == 2)
+                        drapeCaps[c] = new Capsule { A = entry.Bc.A, B = entry.Bc.B, OldA = entry.Bc.A, OldB = entry.Bc.B, Radius = entry.Bc.Radius };
+                    else
+                        drapeCaps[c] = new Capsule();
+                }
+                else drapeCaps[c] = cb.Current();
+            }
+            if (Tuning.Active.Hang)
+            {
+                int tc = torso.Count;
+                if (torsoCaps.Length != tc) torsoCaps = new Capsule[tc];
+                for (int c = 0; c < tc; c++)
+                {
+                    DynamicBoneCollider nat = torso[c].Native;
+                    if (!object.ReferenceEquals(nat, null))
+                    {
+                        CachedCollider entry;
+                        if (!colliderCache.TryGetValue(nat, out entry))
+                        {
+                            if (nat != null) entry = BoneAdapter.SampleDynamicCollider(nat, colliderTransforms);
+                            colliderCache[nat] = entry;
+                        }
+                        if (entry.State == 2)
+                            torsoCaps[c] = new Capsule { A = entry.Bc.A, B = entry.Bc.B, OldA = entry.Bc.A, OldB = entry.Bc.B, Radius = entry.Bc.Radius };
+                        else
+                            torsoCaps[c] = new Capsule();
+                    }
+                    else torsoCaps[c] = torso[c].Current();
+                }
+            }
+            // Compute side normals via exact Unity TransformDirection on the main thread (few dozen per garment).
+            Side[] sides = Solver.Sides;
+            for (int i = 0; i < sides.Length; i++)
+            {
+                int fi = sideFrameIndex[i];
+                if (fi < 0) continue;
+                Transform sf = sideFrames[fi];
+                if (sf != null)
+                {
+                    Side side = sides[i];
+                    side.Normal = Convert.ToV(sf.TransformDirection(localSides[i]).normalized);
+                    sides[i] = side;
+                }
+            }
+            bool canParallel = allPortable && Coordinator.UsePort && !Coordinator.ShadowPort && !Solver.UseSurfaceExtra;
+            pendingMargin = margin; pendingStrength = strength; pendingDeltaTime = deltaTime;
+            pendingSteps = steps; pendingReset = reset;
+            if (canParallel)
+            {
+                pendingApply = true;
+#if !COM3D2
+                if (nativeGarment != IntPtr.Zero && NativeAccel.Available && !Solver.Trace)
+                {
+                    bool allSim = true;
+                    for (int i = 0; i < boneCount; i++) if (!Bones[i].Simulated) { allSim = false; break; }
+                    if (allSim)
+                    {
+                        if (!nativeSynced)
+                        {
+                            for (int i = 0; i < n; i++) natHeld[i] = heldNodes[i] ? (byte)1 : (byte)0;
+                            for (int c = 0; c < colCount; c++)
+                            {
+                                ColliderBinding cb = Colliders[c];
+                                natHasLast[c] = cb.HasLast ? (byte)1 : (byte)0;
+                                natSyncCaps[c] = new SgCapsuleIn { Ax = cb.Last.A.X, Ay = cb.Last.A.Y, Az = cb.Last.A.Z, Bx = cb.Last.B.X, By = cb.Last.B.Y, Bz = cb.Last.B.Z, Radius = cb.Last.Radius, SurfaceOnly = cb.Last.SurfaceOnly ? (byte)1 : (byte)0 };
+                            }
+                            if (lastReference == null || lastReference.Length != n) lastReference = new V3[n];
+                            NativeAccel.GarmentSyncIn(nativeGarment, natHeld, natSyncCaps, natHasLast, lastReference, hasLastReference, forceReset, stuckTime, recoveryCooldown, Solver.Recoveries, Recoveries);
+                            nativeSynced = true;
+                        }
+                        int bcCursor = 0;
+                        for (int i = 0; i < boneCount; i++)
+                        {
+                            SgChainFrame cf = new SgChainFrame();
+                            Bones[i].FillNative(ref cf, natNodes, ref natBodyCols, ref bcCursor);
+                            natChains[i] = cf;
+                        }
+                        for (int c = 0; c < colCount; c++)
+                        {
+                            Capsule cap = drapeCaps[c];
+                            natDrapeCaps[c] = new SgCapsuleIn { Ax = cap.A.X, Ay = cap.A.Y, Az = cap.A.Z, Bx = cap.B.X, By = cap.B.Y, Bz = cap.B.Z, Radius = cap.Radius, SurfaceOnly = cap.SurfaceOnly ? (byte)1 : (byte)0 };
+                        }
+                        int torsoCount = Tuning.Active.Hang ? torso.Count : 0;
+                        if (torsoCount > natTorsoCaps.Length) natTorsoCaps = new SgCapsuleIn[torsoCount];
+                        for (int c = 0; c < torsoCount; c++)
+                        {
+                            Capsule cap = torsoCaps[c];
+                            natTorsoCaps[c] = new SgCapsuleIn { Ax = cap.A.X, Ay = cap.A.Y, Az = cap.A.Z, Bx = cap.B.X, By = cap.B.Y, Bz = cap.B.Z, Radius = cap.Radius, SurfaceOnly = cap.SurfaceOnly ? (byte)1 : (byte)0 };
+                        }
+                        SgGarmentParams gp;
+                        gp.Margin = margin; gp.Strength = strength; gp.DeltaTime = deltaTime;
+                        gp.DrapeSlack = Tuning.Active.DrapeSlack; gp.StuckDepth = Tuning.Active.StuckDepth;
+                        gp.StuckSeconds = Tuning.Active.StuckSeconds; gp.RecoveryCooldown = Tuning.Active.RecoveryCooldown;
+                        gp.MaxContactCorrection = Solver.MaxContactCorrection; gp.MaxSweepCorrection = Solver.MaxSweepCorrection;
+                        gp.MaxSurfaceExtra = Solver.MaxSurfaceExtra; gp.HemSmoothing = Solver.HemSmoothing;
+                        gp.ReferenceJump = referenceJump;
+                        gp.Steps = steps; gp.Iterations = Solver.Iterations; gp.Substeps = Solver.Substeps;
+                        gp.SideFrameCount = sideFrameRots.Length; gp.TorsoCount = torsoCount; gp.BodyColliderTotal = bcCursor;
+                        gp.Reset = reset ? (byte)1 : (byte)0; gp.Drape = Tuning.Active.Drape ? (byte)1 : (byte)0;
+                        gp.Hang = Tuning.Active.Hang ? (byte)1 : (byte)0; gp.AllowDeficit = Tuning.Active.AllowDeficit ? (byte)1 : (byte)0;
+                        gp.OneSide = Tuning.Active.OneSide ? (byte)1 : (byte)0; gp.HeldRelax = Tuning.Active.HeldRelax ? (byte)1 : (byte)0;
+                        gp.Settle = Solver.SettleEnabled ? (byte)1 : (byte)0; gp.NodeCollision = Solver.NodeCollision ? (byte)1 : (byte)0;
+                        gp.PanelCollision = Solver.IncludePanelCollision ? (byte)1 : (byte)0; gp.ParentSide = Solver.ParentSideRule ? (byte)1 : (byte)0;
+                        gp.UseSides = Solver.UseSides ? (byte)1 : (byte)0; gp.UseBending = Solver.UseBending ? (byte)1 : (byte)0;
+                        gp.UseSeams = Solver.UseSeams ? (byte)1 : (byte)0; gp.UseSurfaceExtra = 0;
+                        gp.P0 = gp.P1 = 0;
+                        NativeAccel.GarmentPrepare(nativeGarment, ref gp, natChains, natNodes, natDrapeCaps, natTorsoCaps, sideFrameRots, natBodyCols);
+                        PendingNative = true;
+                    }
+                    else nativeSynced = false;
+                }
+                else nativeSynced = false;
+#endif
+                return true;
+            }
+            nativeSynced = false;
+            for (int i = 0; i < boneCount; i++) Bones[i].FinishCacheMath();
+            // Fallback: non-portable DynamicBone_Ver01, ShadowPort, or SurfaceExtra sampling runs on main thread.
             long timer = System.Diagnostics.Stopwatch.GetTimestamp();
-            draped = Tuning.Active.Drape && Coordinator.UsePort && LayRest(margin);
+            draped = Tuning.Active.Drape && Coordinator.UsePort && LayRestMath(margin);
             double lay = Ms(timer), port = 0, solve = 0;
             if (!draped) { for (int i = 0; i < Solver.Deficit.Length; i++) Solver.Deficit[i] = 0; Solver.Outward = new V3[0]; }
             Solver.UseOutward = Tuning.Active.OneSide;
             for (int step = 0; step < steps; step++)
             {
                 timer = System.Diagnostics.Stopwatch.GetTimestamp();
+#if COM3D2
+                calm.Restore(Bones);
+#endif
                 foreach (BoneAdapter b in Bones) b.Substep(heldNodes, draped ? restPose : null, draped ? drapedPose : null);
                 port += Ms(timer); timer = System.Diagnostics.Stopwatch.GetTimestamp();
                 SolveOnce(margin, strength, reset && step == 0);
                 solve += Ms(timer);
             }
             LayMs += (lay - LayMs) * .05; PortMs += (port - PortMs) * .05; SolveMs += (solve - SolveMs) * .05;
+            return false;
         }
-        // The rig's rest pose for every node, and that pose laid over the body
-        // (Core.Drape). False when there is nothing to lay it on.
-        bool LayRest(float margin)
+        void UpdateSideNormals()
+        {
+            Side[] sides = Solver.Sides;
+            for (int i = 0; i < sides.Length; i++)
+            {
+                int fi = sideFrameIndex[i];
+                if (fi < 0) continue;
+                Quaternion q = sideFrameRots[fi];
+                Vector3 v = localSides[i];
+                float num = q.x * 2f, num2 = q.y * 2f, num3 = q.z * 2f;
+                float num4 = q.x * num, num5 = q.y * num2, num6 = q.z * num3;
+                float num7 = q.x * num2, num8 = q.x * num3, num9 = q.y * num3;
+                float num10 = q.w * num, num11 = q.w * num2, num12 = q.w * num3;
+                float nx = (1f - (num5 + num6)) * v.x + (num7 - num12) * v.y + (num8 + num11) * v.z;
+                float ny = (num7 + num12) * v.x + (1f - (num4 + num6)) * v.y + (num9 - num10) * v.z;
+                float nz = (num8 - num11) * v.x + (num9 + num10) * v.y + (1f - (num4 + num5)) * v.z;
+                float lSq = nx * nx + ny * ny + nz * nz;
+                Side side = sides[i];
+                if (lSq > 1e-10f) { float inv = 1f / (float)Math.Sqrt(lSq); side.Normal = new V3(nx * inv, ny * inv, nz * inv); }
+                else side.Normal = new V3();
+                sides[i] = side;
+            }
+        }
+        // Pure-math physics execution, safe to run on a background worker thread.
+        public void ComputeStep()
+        {
+            PendingNative = false;
+            nativeSynced = false;
+            long timer = System.Diagnostics.Stopwatch.GetTimestamp();
+            for (int i = 0; i < Bones.Count; i++) Bones[i].FinishCacheMath();
+            draped = Tuning.Active.Drape && LayRestMath(pendingMargin);
+            double lay = Ms(timer), port = 0, solve = 0;
+            if (!draped) { for (int i = 0; i < Solver.Deficit.Length; i++) Solver.Deficit[i] = 0; Solver.Outward = new V3[0]; }
+            Solver.UseOutward = Tuning.Active.OneSide;
+            // Precompute link rest lengths once per frame from cached references.
+            for (int i = 0; i < Bones.Count; i++) Bones[i].Read(Solver.Nodes);
+            for (int i = 0; i < Solver.Links.Length; i++)
+            {
+                Link link = Solver.Links[i]; link.Length = (Solver.Nodes[link.A].Reference - Solver.Nodes[link.B].Reference).Length * (link.Bending ? link.Rest : 1f); Solver.Links[i] = link;
+            }
+            for (int step = 0; step < pendingSteps; step++)
+            {
+                timer = System.Diagnostics.Stopwatch.GetTimestamp();
+#if COM3D2
+                calm.Restore(Bones);
+#endif
+                for (int i = 0; i < Bones.Count; i++) Bones[i].SubstepMath(heldNodes, draped ? restPose : null, draped ? drapedPose : null);
+                port += Ms(timer); timer = System.Diagnostics.Stopwatch.GetTimestamp();
+                SolveOnceMath(pendingMargin, pendingStrength, pendingReset && step == 0, pendingDeltaTime);
+                solve += Ms(timer);
+            }
+            LayMs += (lay - LayMs) * .05; PortMs += (port - PortMs) * .05; SolveMs += (solve - SolveMs) * .05;
+        }
+        public void ApplyStep()
+        {
+            if (!pendingApply) return;
+            pendingApply = false;
+            if (PendingNative)
+            {
+                PendingNative = false;
+                int n = Solver.Nodes.Length, colCount = Colliders.Count, slots = colCount * n;
+                bool wantDrape = Tuning.Active.RigidFinish || Tuning.Active.HemFall;
+                if (wantDrape)
+                {
+                    if (Solver.Deficit.Length != slots) Solver.Deficit = new float[slots];
+                    if (Solver.Outward.Length != slots) Solver.Outward = new V3[slots];
+                }
+                SgGarmentOut gOut;
+                NativeAccel.GarmentReadOut(nativeGarment, out gOut, natOutPos, natOutPrev, natHeld, Solver.Deficit, Solver.Outward, wantDrape);
+                Solver.Margin = pendingMargin;
+                Solver.Strength = pendingStrength;
+                draped = gOut.Draped != 0;
+                Solver.UseOutward = Tuning.Active.OneSide;
+                if (wantDrape && !draped && Solver.Outward.Length != 0) Solver.Outward = new V3[0];
+                for (int i = 0; i < Bones.Count; i++) Bones[i].ApplyNativeParticles(natOutPos, natOutPrev);
+                Node[] nodes = Solver.Nodes;
+                for (int i = 0; i < n; i++)
+                {
+                    int o = i * 3;
+                    nodes[i].Position = new V3(natOutPos[o], natOutPos[o + 1], natOutPos[o + 2]);
+                    nodes[i].Previous = new V3(natOutPrev[o], natOutPrev[o + 1], natOutPrev[o + 2]);
+                    heldNodes[i] = natHeld[i] != 0;
+                }
+                Capsule[] sCaps = Solver.Colliders;
+                for (int c = 0; c < colCount; c++)
+                {
+                    ColliderBinding cb = Colliders[c];
+                    if (cb.LocalPatch) { sCaps[c] = new Capsule(); continue; }
+                    sCaps[c] = cb.SampleFrom(drapeCaps[c], pendingReset);
+                }
+                Solver.Contacts = gOut.Contacts;
+                Solver.Recoveries = gOut.SolverRecoveries;
+                Recoveries = gOut.GarmentRecoveries;
+                forceReset = gOut.ForceReset != 0;
+                stuckTime = gOut.StuckTime;
+                recoveryCooldown = gOut.RecoveryCooldown;
+                LayMs += (gOut.LayMs - LayMs) * .05;
+                PortMs += (gOut.PortMs - PortMs) * .05;
+                SolveMs += (gOut.SolveMs - SolveMs) * .05;
+                for (int i = 0; i < Bones.Count; i++)
+                {
+                    BoneAdapter b = Bones[i];
+                    b.ResetTransformsForApply();
+                    b.Accessor.Apply(b.Component);
+                }
+                ClearDrawn();
+                MeasureJitter();
+                return;
+            }
+            for (int i = 0; i < Bones.Count; i++)
+            {
+                BoneAdapter b = Bones[i];
+                if (!b.Simulated) continue;
+                b.Accessor.Apply(b.Component);
+            }
+            ClearDrawn();
+        }
+        public void Step(float margin, float strength)
+        {
+            if (PrepareStep(margin, strength, Time.deltaTime, false, Time.frameCount))
+            {
+                ComputeStep();
+                ApplyStep();
+            }
+        }
+        // Pure-math drape using per-frame cached rest poses and capsules.
+        bool LayRestMath(float margin)
         {
             int n = Solver.Nodes.Length;
             if (n == 0 || Colliders.Count == 0) return false;
-            if (restPose.Length != n) { restPose = new V3[n]; drapedPose = new V3[n]; nodeRadius = new float[n]; }
-            if (drapeCaps.Length != Colliders.Count) drapeCaps = new Capsule[Colliders.Count];
-            foreach (BoneAdapter b in Bones) for (int i = 0; i < b.Particles.Length; i++) restPose[b.Offset + i] = Convert.ToV(b.Reference(i));
+            for (int bi = 0; bi < Bones.Count; bi++)
+            {
+                BoneAdapter b = Bones[bi];
+                for (int i = 0; i < b.Particles.Length; i++) restPose[b.Offset + i] = Convert.ToV(b.Reference(i));
+            }
             Capsule[] obstacles = null;
             if (Tuning.Active.Hang)
             {
                 if (hungPose.Length != n) hungPose = new V3[n];
                 Drape.Hang(restPose, Solver.Parents, new V3(0, -1, 0), hungPose);
                 System.Array.Copy(hungPose, restPose, n);
-                if (torsoCaps.Length != torso.Count) torsoCaps = new Capsule[torso.Count];
-                for (int c = 0; c < torso.Count; c++) torsoCaps[c] = torso[c].Current();
                 obstacles = torsoCaps;
             }
-            for (int c = 0; c < Colliders.Count; c++) drapeCaps[c] = Colliders[c].Current();
-            // The same clearance a contact asks for, so the spring's target and
-            // the contact's target are one place and neither has to win.
             for (int i = 0; i < n; i++) nodeRadius[i] = surfaceNodes[i] ? 0 : Solver.Nodes[i].Radius;
             int slots = drapeCaps.Length * n;
             if (Solver.Deficit.Length != slots) Solver.Deficit = new float[slots];
@@ -263,6 +665,59 @@ namespace SkirtGuard
             if (Solver.Outward.Length != slots) Solver.Outward = new V3[slots];
             Drape.Sides(drapedPose, drapeCaps, Solver.Outward);
             return true;
+        }
+        void SolveOnceMath(float margin, float strength, bool reset, float deltaTime)
+        {
+            for (int i = 0; i < Bones.Count; i++) Bones[i].Read(Solver.Nodes);
+            reset |= ReferenceJumped();
+            for (int i = 0; i < surfaceNodes.Length; i++) if (surfaceNodes[i]) Solver.Nodes[i].Radius = 0;
+            for (int i = 0; i < Colliders.Count; i++)
+            {
+                if (!Solver.UseSurfaceExtra && Colliders[i].LocalPatch) { Solver.Colliders[i] = new Capsule(); continue; }
+                Solver.Colliders[i] = Colliders[i].SampleFrom(drapeCaps[i], reset);
+            }
+            Solver.Margin = margin; Solver.Strength = strength;
+            if (reset)
+            {
+                Solver.Recover(); forceReset = false;
+                if (draped && drapedPose.Length == Solver.Nodes.Length)
+                    for (int i = 0; i < Solver.Nodes.Length; i++)
+                        if (Solver.Nodes[i].InverseMass > 0 && drapedPose[i].Finite) Solver.Nodes[i].Position = Solver.Nodes[i].Previous = drapedPose[i];
+            }
+            if (heldNodes.Length != Solver.Nodes.Length) heldNodes = new bool[Solver.Nodes.Length];
+            Solver.HeldLastStep = heldNodes;
+            Solver.Solve();
+#if COM3D2
+            calm.Run(Solver.Nodes, reset);
+#endif
+            for (int i = 0; i < heldNodes.Length; i++) heldNodes[i] = Solver.Held(i, HeldThreshold);
+            int penetrating = 0, free = 0;
+            float stuckDepth = Tuning.Active.StuckDepth * .001f;
+            for (int i = 0; i < Solver.Nodes.Length; i++)
+            {
+                Node node = Solver.Nodes[i]; if (node.InverseMass <= 0) continue;
+                free++;
+                for (int c = 0; c < Solver.Colliders.Length; c++)
+                {
+                    Capsule cap = Solver.Colliders[c]; if (cap.Radius <= 0 || cap.SurfaceOnly) continue;
+                    float lim = cap.Radius + node.Radius - stuckDepth;
+                    if (lim <= 0f) continue;
+                    V3 np = node.Position;
+                    if (np.X < (cap.A.X < cap.B.X ? cap.A.X : cap.B.X) - lim || np.X > (cap.A.X > cap.B.X ? cap.A.X : cap.B.X) + lim
+                        || np.Y < (cap.A.Y < cap.B.Y ? cap.A.Y : cap.B.Y) - lim || np.Y > (cap.A.Y > cap.B.Y ? cap.A.Y : cap.B.Y) + lim
+                        || np.Z < (cap.A.Z < cap.B.Z ? cap.A.Z : cap.B.Z) - lim || np.Z > (cap.A.Z > cap.B.Z ? cap.A.Z : cap.B.Z) + lim) continue;
+                    if ((np - Geometry.OnSegment(np, cap.A, cap.B)).LengthSquared < lim * lim) { penetrating++; break; }
+                }
+            }
+            recoveryCooldown = recoveryCooldown > deltaTime ? recoveryCooldown - deltaTime : 0f;
+            bool stuck = free > 0 && penetrating * 4 >= free;
+            stuckTime = stuck ? stuckTime + deltaTime : 0f;
+            if (stuckTime > Tuning.Active.StuckSeconds && recoveryCooldown <= 0f) { forceReset = true; stuckTime = 0f; recoveryCooldown = Tuning.Active.RecoveryCooldown; Recoveries++; }
+#if COM3D2
+            calm.Show(Solver.Nodes);
+#endif
+            for (int i = 0; i < Bones.Count; i++) Bones[i].Write(Solver.Nodes);
+            MeasureJitter();
         }
         void ApplyTuning()
         {
@@ -337,8 +792,7 @@ namespace SkirtGuard
             for (int i = 0; i < Solver.Sides.Length; i++)
             {
                 Side side = Solver.Sides[i]; Transform frame = Colliders[side.Collider].Frame;
-                if (frame != null) side.Normal = Convert.ToV(frame.TransformDirection(localSides[i]).normalized);
-                Solver.Sides[i] = side;
+                if (frame != null) { side.Normal = Convert.ToV(frame.TransformDirection(localSides[i]).normalized); Solver.Sides[i] = side; }
             }
             if (reset)
             {
@@ -378,6 +832,9 @@ namespace SkirtGuard
                 SurfaceSampleMs+=(sampleMs-SurfaceSampleMs)*.05;
             }
             Solver.Solve();
+#if COM3D2
+            calm.Run(Solver.Nodes, reset);
+#endif
             for (int i = 0; i < heldNodes.Length; i++) heldNodes[i] = Solver.Held(i, HeldThreshold);
             // Recovery exists for invalid motion and teleports. Cloth lying against a
             // body sits a few millimetres inside a capsule all the time, and treating
@@ -398,6 +855,9 @@ namespace SkirtGuard
             bool stuck = free > 0 && penetrating * 4 >= free;
             stuckTime = stuck ? stuckTime + Time.deltaTime : 0;
             if (stuckTime > Tuning.Active.StuckSeconds && recoveryCooldown <= 0) { forceReset = true; stuckTime = 0; recoveryCooldown = Tuning.Active.RecoveryCooldown; Recoveries++; }
+#if COM3D2
+            calm.Show(Solver.Nodes);
+#endif
             foreach (BoneAdapter b in Bones) b.Write(Solver.Nodes);
             foreach (BoneAdapter b in Bones) if (b.Simulated) b.Accessor.Apply(b.Component);
             ClearDrawn();
@@ -450,9 +910,43 @@ namespace SkirtGuard
                 }
             }
             int n = Solver.Nodes.Length, chains = Bones.Count, levels = 0;
-            for (int k = 0; k < chains; k++) levels = Mathf.Max(levels, drawn[k].Length);
+            for (int k = 0; k < chains; k++) if (drawn[k].Length > levels) levels = drawn[k].Length;
+            if (levels <= 1) return;
             if (drawnWant.Length != chains) drawnWant = new Quaternion[chains];
+            if (levelHasTurn.Length != levels) levelHasTurn = new bool[levels];
             bool rigid = Tuning.Active.RigidFinish, fall = Tuning.Active.HemFall;
+            // Fast check in Medium mode: if no chain has a tail bone and no prior turn exists, nothing to do.
+            if (!rigid)
+            {
+                bool anyTail = false;
+                for (int k = 0; k < chains; k++) if (drawn[k].Length > Bones[k].Transforms.Length) { anyTail = true; break; }
+                if (!anyTail) return;
+            }
+            // Pre-filter active non-surface colliders with precomputed AABB & segment vectors once per ClearDrawn.
+            Capsule[] allCaps = Solver.Colliders;
+            if (drawnCaps.Length < allCaps.Length) drawnCaps = new ActiveCap[allCaps.Length];
+            int acCount = 0;
+            float sMargin = Solver.Margin;
+            for (int c = 0; c < allCaps.Length; c++)
+            {
+                Capsule cap = allCaps[c];
+                if (cap.Radius <= 0f || cap.SurfaceOnly) continue;
+                ActiveCap ac;
+                ac.Index = c; ac.A = cap.A; ac.B = cap.B;
+                ac.Ax = cap.A.X; ac.Ay = cap.A.Y; ac.Az = cap.A.Z;
+                ac.Dx = cap.B.X - ac.Ax; ac.Dy = cap.B.Y - ac.Ay; ac.Dz = cap.B.Z - ac.Az;
+                ac.DSq = ac.Dx * ac.Dx + ac.Dy * ac.Dy + ac.Dz * ac.Dz;
+                ac.MinX = ac.Ax < cap.B.X ? ac.Ax : cap.B.X; ac.MaxX = ac.Ax > cap.B.X ? ac.Ax : cap.B.X;
+                ac.MinY = ac.Ay < cap.B.Y ? ac.Ay : cap.B.Y; ac.MaxY = ac.Ay > cap.B.Y ? ac.Ay : cap.B.Y;
+                ac.MinZ = ac.Az < cap.B.Z ? ac.Az : cap.B.Z; ac.MaxZ = ac.Az > cap.B.Z ? ac.Az : cap.B.Z;
+                ac.RadiusPlusMargin = cap.Radius + sMargin;
+                drawnCaps[acCount++] = ac;
+            }
+            drawnCapCount = acCount;
+            bool useSurf = Solver.UseSurfaceExtra, useOut = Solver.UseOutward;
+            float[] surfExtra = Solver.SurfaceExtra, deficit = Solver.Deficit;
+            V3[] outward = Solver.Outward;
+            int surfLen = surfExtra.Length, defLen = deficit.Length, outLen = outward.Length;
             // The garment's centre, for the one direction a straight-up hem has
             // no other reason to fall toward: outward.
             V3 centre = new V3(); int roots = 0;
@@ -466,6 +960,7 @@ namespace SkirtGuard
             // the panel whole.
             for (int j = 1; j < levels; j++)
             {
+                bool anyWant = false;
                 for (int k = 0; k < chains; k++)
                 {
                     drawnWant[k] = Quaternion.identity;
@@ -479,7 +974,7 @@ namespace SkirtGuard
                     // and only where it rests on the body; High every drawn bone.
                     bool firstTail = j == simulated;
                     if (!rigid && !(fall && firstTail)) continue;
-                    Transform pivot = chain[Mathf.Min(j - 1, simulated - 1)], child = chain[j];
+                    Transform pivot = chain[j - 1 < simulated - 1 ? j - 1 : simulated - 1], child = chain[j];
                     int node = drawnNode[k][j];
                     V3 pv = Convert.ToV(pivot.position), start = Convert.ToV(child.position), x = start;
                     float length = (start - pv).Length;
@@ -495,7 +990,7 @@ namespace SkirtGuard
                         {
                             if (!moved || !x.Finite) continue;
                             Vector3 f = Convert.ToUnity(start - pv), t = Convert.ToUnity(x - pv);
-                            if (f.sqrMagnitude > 1e-10f && t.sqrMagnitude > 1e-10f) drawnWant[k] = Quaternion.FromToRotation(f, t);
+                            if (f.sqrMagnitude > 1e-10f && t.sqrMagnitude > 1e-10f) { drawnWant[k] = Quaternion.FromToRotation(f, t); anyWant = true; }
                             continue;
                         }
                     }
@@ -506,25 +1001,38 @@ namespace SkirtGuard
                     for (int pass = 0; pass < 3; pass++)
                     {
                         bool inside = false;
-                        for (int c = 0; c < Solver.Colliders.Length; c++)
+                        for (int ci = 0; ci < acCount; ci++)
                         {
-                            Capsule cap = Solver.Colliders[c];
-                            if (cap.Radius <= 0 || cap.SurfaceOnly) continue;
-                            float r = cap.Radius + Solver.Margin + Solver.Extra(c, node);
-                            if (r <= 0) continue;
-                            V3 axis = Geometry.OnSegment(x, cap.A, cap.B), radial = x - axis;
-                            if (radial.LengthSquared >= r * r) continue;
-                            int slot = c * n + node;
-                            V3 side = Solver.UseOutward && slot < Solver.Outward.Length ? Solver.Outward[slot] : new V3();
-                            V3 normal = side.LengthSquared > 0f ? Drape.Mirror(radial, side) : Drape.OutsideNormal(pv, cap.A, cap.B, radial);
-                            // Deep inside, the radial is a few millimetres long and
-                            // swings with every small move; there the side decides.
-                            if (side.LengthSquared > 0f) { float w = Mathf.Clamp01(radial.Length / r); normal = (normal * w + side * (1f - w)).Unit(side); }
-                            x = axis + normal * r;
+                            ActiveCap ac = drawnCaps[ci];
+                            int slot = ac.Index * n + node;
+                            float ex = useSurf && slot < surfLen ? surfExtra[slot] : 0f;
+                            if (slot < defLen) ex -= deficit[slot];
+                            float r = ac.RadiusPlusMargin + ex;
+                            if (r <= 0f) continue;
+                            if (x.X < ac.MinX - r || x.X > ac.MaxX + r
+                                || x.Y < ac.MinY - r || x.Y > ac.MaxY + r
+                                || x.Z < ac.MinZ - r || x.Z > ac.MaxZ + r) continue;
+                            float qx = ac.Ax, qy = ac.Ay, qz = ac.Az;
+                            if (ac.DSq > 1e-12f)
+                            {
+                                float u = ((x.X - ac.Ax) * ac.Dx + (x.Y - ac.Ay) * ac.Dy + (x.Z - ac.Az) * ac.Dz) / ac.DSq;
+                                if (u > 1f) u = 1f;
+                                if (u > 0f) { qx += ac.Dx * u; qy += ac.Dy * u; qz += ac.Dz * u; }
+                            }
+                            float rx = x.X - qx, ry = x.Y - qy, rz = x.Z - qz;
+                            float radSq = rx * rx + ry * ry + rz * rz;
+                            if (radSq >= r * r) continue;
+                            V3 axis = new V3(qx, qy, qz), radial = new V3(rx, ry, rz);
+                            V3 side = useOut && slot < outLen ? outward[slot] : new V3();
+                            bool hasSide = side.X * side.X + side.Y * side.Y + side.Z * side.Z > 0f;
+                            V3 normal = hasSide ? Drape.Mirror(radial, side) : Drape.OutsideNormal(pv, ac.A, ac.B, radial);
+                            if (hasSide) { float w = (float)Math.Sqrt(radSq) / r; if (w > 1f) w = 1f; normal = new V3(normal.X * w + side.X * (1f - w), normal.Y * w + side.Y * (1f - w), normal.Z * w + side.Z * (1f - w)).Unit(side); }
+                            x = new V3(qx + normal.X * r, qy + normal.Y * r, qz + normal.Z * r);
                             inside = true;
                         }
-                        V3 hang = x - pv; float l = hang.Length;
-                        if (length > 1e-6f && l > 1e-7f) x = pv + hang * (length / l);
+                        float hx = x.X - pv.X, hy = x.Y - pv.Y, hz = x.Z - pv.Z;
+                        float l = (float)Math.Sqrt(hx * hx + hy * hy + hz * hz);
+                        if (length > 1e-6f && l > 1e-7f) { float s = length / l; x = new V3(pv.X + hx * s, pv.Y + hy * s, pv.Z + hz * s); }
                         if (!inside) break;
                         moved = true;
                     }
@@ -536,15 +1044,17 @@ namespace SkirtGuard
                     }
                     if (!moved || !x.Finite) continue;
                     Vector3 from = Convert.ToUnity(start - pv), to = Convert.ToUnity(x - pv);
-                    if (from.sqrMagnitude > 1e-10f && to.sqrMagnitude > 1e-10f) drawnWant[k] = Quaternion.FromToRotation(from, to);
+                    if (from.sqrMagnitude > 1e-10f && to.sqrMagnitude > 1e-10f) { drawnWant[k] = Quaternion.FromToRotation(from, to); anyWant = true; }
                 }
+                if (!anyWant && !levelHasTurn[j]) continue;
+                bool stillHasTurn = false;
                 for (int k = 0; k < chains; k++)
                 {
                     if (!Bones[k].Simulated || j >= drawn[k].Length) continue;
                     Quaternion world = drawnWant[k];
                     float best = Quaternion.Angle(world, Quaternion.identity);
                     int simulated = Bones[k].Transforms.Length;
-                    Transform pivot = drawn[k][Mathf.Min(j - 1, simulated - 1)];
+                    Transform pivot = drawn[k][j - 1 < simulated - 1 ? j - 1 : simulated - 1];
                     // A neighbour's turn is taken to keep the panel whole - but at
                     // the hem, not one that would lift this chain's hem higher
                     // than its own answer: half of a neighbour turned up over a
@@ -565,25 +1075,49 @@ namespace SkirtGuard
                     // bounded angle a frame, so where the leg's "outside" flips
                     // (a thigh sliding right under a chain) the bone swings round
                     // instead of jumping a thigh's width in one frame.
-                    Quaternion target = Quaternion.Inverse(pivot.rotation) * world * pivot.rotation;
+                    Quaternion rot = pivot.rotation;
+                    Quaternion target = Quaternion.Inverse(rot) * world * rot;
                     Quaternion turn = Quaternion.RotateTowards(drawnTurn[k][j], target, TurnRate * Mathf.Max(Time.deltaTime, 1f / 240f));
                     drawnTurn[k][j] = turn;
-                    if (Quaternion.Angle(turn, Quaternion.identity) > .01f) pivot.rotation = pivot.rotation * turn;
+                    if (Quaternion.Angle(turn, Quaternion.identity) > .01f) { pivot.rotation = rot * turn; stillHasTurn = true; }
+                    else if (Quaternion.Angle(turn, Quaternion.identity) > 1e-4f) stillHasTurn = true;
                 }
+                levelHasTurn[j] = stillHasTurn;
             }
         }
         // 1 where a node rests on a body capsule, falling to 0 at 30 mm away.
         float Touch(V3 p, int node, int n)
         {
-            float best = 1e9f;
-            for (int c = 0; c < Solver.Colliders.Length; c++)
+            float best = HemTouchRange;
+            bool useSurf = Solver.UseSurfaceExtra;
+            float[] surfExtra = Solver.SurfaceExtra, deficit = Solver.Deficit;
+            int surfLen = surfExtra.Length, defLen = deficit.Length;
+            for (int ci = 0; ci < drawnCapCount; ci++)
             {
-                Capsule cap = Solver.Colliders[c];
-                if (cap.Radius <= 0 || cap.SurfaceOnly) continue;
-                float gap = (p - Geometry.OnSegment(p, cap.A, cap.B)).Length - cap.Radius - Solver.Margin - Solver.Extra(c, node);
+                ActiveCap ac = drawnCaps[ci];
+                int slot = ac.Index * n + node;
+                float ex = useSurf && slot < surfLen ? surfExtra[slot] : 0f;
+                if (slot < defLen) ex -= deficit[slot];
+                float r = ac.RadiusPlusMargin + ex;
+                float maxR = r + best;
+                if (maxR <= 0f) continue;
+                if (p.X < ac.MinX - maxR || p.X > ac.MaxX + maxR
+                    || p.Y < ac.MinY - maxR || p.Y > ac.MaxY + maxR
+                    || p.Z < ac.MinZ - maxR || p.Z > ac.MaxZ + maxR) continue;
+                float qx = ac.Ax, qy = ac.Ay, qz = ac.Az;
+                if (ac.DSq > 1e-12f)
+                {
+                    float u = ((p.X - ac.Ax) * ac.Dx + (p.Y - ac.Ay) * ac.Dy + (p.Z - ac.Az) * ac.Dz) / ac.DSq;
+                    if (u > 1f) u = 1f;
+                    if (u > 0f) { qx += ac.Dx * u; qy += ac.Dy * u; qz += ac.Dz * u; }
+                }
+                float rx = p.X - qx, ry = p.Y - qy, rz = p.Z - qz;
+                float dSq = rx * rx + ry * ry + rz * rz;
+                if (dSq >= maxR * maxR) continue;
+                float gap = (float)Math.Sqrt(dSq) - r;
                 if (gap < best) best = gap;
             }
-            return Mathf.Clamp01(1f - best / HemTouchRange);
+            return best >= HemTouchRange ? 0f : (best <= 0f ? 1f : 1f - best / HemTouchRange);
         }
         // The hem point x, hanging `length` from pv, turned toward gravity until
         // it points HemDroop below level - by `touch` of the way - and no further
@@ -617,6 +1151,7 @@ namespace SkirtGuard
         { return Drape.Fall(pv, x, length, touch, centre, new V3(0, -1, 0), HemDroop); }
         const float HemTouchRange = .03f, HemDroop = 10f;
         Quaternion[] drawnWant = new Quaternion[0];
+        bool[] levelHasTurn = new bool[0];
         readonly bool ringClosed;
         Transform[][] drawn;
         int[][] drawnNode;
@@ -642,6 +1177,7 @@ namespace SkirtGuard
         }
         public void Release()
         {
+            if (nativeGarment != IntPtr.Zero) { NativeAccel.GarmentDestroy(nativeGarment); nativeGarment = IntPtr.Zero; }
             if(surface!=null)surface.Dispose();
             foreach (BoneAdapter b in Bones)
                 try { if (b.Component != null && b.Valid) b.Accessor.Reset(b.Component); }

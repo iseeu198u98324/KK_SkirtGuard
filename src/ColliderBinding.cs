@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using UnityEngine;
 using SkirtGuard.Core;
+#if COM3D2
+using ChaControl = TBody;
+#endif
 
 namespace SkirtGuard
 {
@@ -18,11 +21,14 @@ namespace SkirtGuard
         public Transform Frame { get { return Native != null ? Native.transform : Start; } }
         public Capsule Sample(bool reset)
         {
-            Capsule result = Current();
-            if (Native != null && !Native.isActiveAndEnabled) return result;
-            result.OldA = HasLast && !reset ? Last.A : result.A;
-            result.OldB = HasLast && !reset ? Last.B : result.B;
-            Last = result; HasLast = true; return result;
+            return SampleFrom(Current(), reset);
+        }
+        public Capsule SampleFrom(Capsule current, bool reset)
+        {
+            if (Native != null && current.Radius <= 0f) return current;
+            current.OldA = HasLast && !reset ? Last.A : current.A;
+            current.OldB = HasLast && !reset ? Last.B : current.B;
+            Last = current; HasLast = true; return current;
         }
         // Where the capsule is now, without advancing the sweep history.
         public Capsule Current()
@@ -31,11 +37,19 @@ namespace SkirtGuard
             if (Native != null)
             {
                 if (!Native.isActiveAndEnabled) return result;
+#if COM3D2
+                float half = Mathf.Max(0, Native.m_Height * 0.5f - Native.m_Radius);
+#else
                 float half = Mathf.Max(0, (Native.m_Height - Native.m_Radius) * 0.5f);
+#endif
                 Vector3 axis = Native.m_Direction == DynamicBoneCollider.Direction.X ? Vector3.right : Native.m_Direction == DynamicBoneCollider.Direction.Y ? Vector3.up : Vector3.forward;
                 result.A = Convert.ToV(Native.transform.TransformPoint(Native.m_Center - axis * half));
                 result.B = Convert.ToV(Native.transform.TransformPoint(Native.m_Center + axis * half));
+#if COM3D2
+                result.Radius = Native.m_Radius * Mathf.Abs(Native.transform.lossyScale.x);
+#else
                 result.Radius = Native.m_Radius * Mathf.Abs(Native.transform.lossyScale.z);
+#endif
             }
             else if (Start != null && End != null && Tuning.Active.LegProxies)
             {
@@ -53,8 +67,12 @@ namespace SkirtGuard
             foreach (BoneAdapter bone in bones)
             {
                 DynamicBone original = bone.Component as DynamicBone;
+#if COM3D2
+                List<DynamicBoneColliderBase> colliders = original != null ? original.m_Colliders : null;
+#else
                 DynamicBone_Ver01 alternative = bone.Component as DynamicBone_Ver01;
                 List<DynamicBoneCollider> colliders = original != null ? original.m_Colliders : alternative.m_Colliders;
+#endif
                 if (colliders == null) continue;
                 foreach (DynamicBoneCollider c in colliders)
                 {
@@ -64,6 +82,10 @@ namespace SkirtGuard
                         result.Add(new ColliderBinding { Native = c });
                 }
             }
+#if COM3D2
+            // Already fitted to the drawn legs. As in Koikatsu, Dynamic Bone itself does not know the calves, only the solver does.
+            foreach (DynamicBoneCollider calf in BodyColliders.Calves(character)) result.Add(new ColliderBinding { Native = calf });
+#else
             Dictionary<string, Transform> rig = new Dictionary<string, Transform>();
             foreach (Transform t in character.GetComponentsInChildren<Transform>(true))
                 if (!rig.ContainsKey(t.name)) rig.Add(t.name, t);
@@ -83,6 +105,7 @@ namespace SkirtGuard
                     AddProxyIfNeeded(result,character,knee,ankle,"leg",side,hasLower);
                 }
             }
+#endif
             return result;
         }
         static void AddProxyIfNeeded(List<ColliderBinding> result,ChaControl cc,Transform start,Transform end,string part,string side,bool hasNative)

@@ -2,7 +2,7 @@
 
 **Stops skirts from clipping through the legs in Koikatsu, the character maker and CharaStudio.**
 
-### [Download version 0.6.0](https://github.com/iseeu198u98324/KK_SkirtGuard/releases/download/v0.6.0/KK_SkirtGuard-0.6.0.zip)
+### [Download version 0.7.0](https://github.com/iseeu198u98324/KK_SkirtGuard/releases/download/v0.7.0/KK_SkirtGuard-0.7.0.zip)
 
 ![The same dance with SkirtGuard off and on](media/preview.gif)
 
@@ -33,7 +33,7 @@ It works in two steps. First it moves the skirt bones out of the legs. Then it p
 
 1. Close the game and Studio.
 2. Download the ZIP from [Releases](https://github.com/iseeu198u98324/KK_SkirtGuard/releases) and copy its `BepInEx` folder into your Koikatsu folder.
-   The DLL goes to `BepInEx/plugins/KK_SkirtGuard/KK_SkirtGuard.dll`.
+   Both `KK_SkirtGuard.dll` and `SkirtGuardNative.dll` (the optional x64 AVX2 cloth accelerator; keep them together — if missing or if the CPU lacks AVX2, the plugin falls back to C#) go into `BepInEx/plugins/KK_SkirtGuard/`.
 3. Start the game or Studio.
 
 To remove it, close the game and delete `BepInEx/plugins/KK_SkirtGuard`. The game's own skirt physics then runs as before. The plugin does not change any body collider lists.
@@ -75,7 +75,7 @@ Automatic detection looks at each clothing and accessory object. It needs severa
 
 ## Limits
 
-- Version 0.6.0 was tested in CharaStudio and the character maker with official skirts. Story mode, VR and modded skirts have not been tested yet.
+- Version 0.7.0 keeps the 0.6.0 bone solver and was tested in CharaStudio with official skirts (0.6.0 was also tested in the character maker). Story mode, VR and modded skirts have not been tested yet.
 - A skirt with no skirt bones (the basic Tight Skirt, for example) is left alone.
 - Cloth against cloth is not solved: a skirt can still cut through a coat or an underskirt.
 - Hands and arms can still go into the skirt. Only the hips and legs push it.
@@ -111,7 +111,16 @@ Other dances, bodies and modded skirts will differ.
 
 ## Performance
 
-For one character wearing a skirt and a jacket, the whole plugin took about 3.5-5 ms a frame in Studio and the character maker. The cloth step is 0.7-3.5 ms of that, depending on the skirt. Cost grows with every character that wears a skirt. **Fast mode** roughly halves the cloth step. These figures are from one test PC; yours will differ.
+Version 0.7.0 runs the cloth pass in a native x64 AVX2 library (`SkirtGuardNative.dll`, statically linked with no extra runtime needed) and solves the exact bone step across a bounded worker pool (up to 8 threads, sized to avoid E-core stragglers).
+
+On an 8-character CharaStudio dance scene (2048x1152, VSync off) with official skirts:
+
+| Scene (8 dancers) | Plugin off | 0.6.0 | 0.7.0 |
+|---|---|---|---|
+| Short skirts (Medium / High) | 93.7-101.8 FPS | 16.1 / 16.7 FPS (42.0-43.5 ms) | 92.1 / 96.8 FPS (1.7-1.9 ms) |
+| Heavy long skirts (Medium / High) | 80.3-84.7 FPS | 11.9 / 13.7 FPS (50.3-56.2 ms) | 89.0 / 94.0 FPS (1.5-1.9 ms) |
+
+On heavy long skirts, 0.7.0 runs faster than with the plugin off because it replaces single-threaded Dynamic Bone updates across all active skirt chains. On CPUs without AVX2 (or without `SkirtGuardNative.dll`), it automatically falls back to the C# cloth pass. **Fast mode** skips extra edge and triangle samples for further savings. These figures are from one test PC; yours will differ.
 
 ## Compatibility notes
 
@@ -121,7 +130,7 @@ For one character wearing a skirt and a jacket, the whole plugin took about 3.5-
 
 ## Source code
 
-The full source is in [src](src). To build the plugin yourself, see [BUILDING.md](BUILDING.md).
+The full source is in [src](src) and [native](native). To build the plugin yourself, see [BUILDING.md](BUILDING.md).
 
 ## License
 

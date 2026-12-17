@@ -10,6 +10,7 @@
     <LangVersion>5</LangVersion>
     <OutputPath>bin\</OutputPath>
     <Optimize>true</Optimize>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <DebugType>none</DebugType>
     <NoStdLib>true</NoStdLib>
   </PropertyGroup>
