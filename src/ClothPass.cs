@@ -21,6 +21,7 @@ namespace SkirtGuard
     internal sealed class ClothPass : IDisposable
     {
         const float Cell = .025f, InvCell = 1f / Cell, CellSq = Cell * Cell, Reach = .05f;
+        const float MaxSkinBack = .03f, MaxWorldDisp = .20f, MaxMidShift = .06f;
         const int PushChunkSize = 128;
         const int MidChunkSize = 192;
         const int SmoothChunkSize = 128;
@@ -93,6 +94,7 @@ namespace SkirtGuard
         {
             public int Bone; public bool Hip; public Transform A, B;
             public float[] Radius = new float[8]; public float Largest;
+            public Vector3 MeasuredScale;
             public Vector3 Pa, Axis; public float LengthSq, InvLengthSq;
             public float Pax, Pay, Paz, Ax, Ay, Az;
             public float S00, S01, S02, S10, S11, S12, S20, S21, S22;
@@ -492,7 +494,17 @@ namespace SkirtGuard
                     limb.Pa = pa; limb.Axis = axis;
                     float lsq = axis.sqrMagnitude; if (lsq < 1e-8f) lsq = 1e-8f;
                     limb.LengthSq = lsq; limb.InvLengthSq = 1f / lsq;
-                    if (limb.Largest <= 0f) natNeedMeasure = true;
+                    Transform lb = bodyBones[limb.Bone];
+                    if (lb != null)
+                    {
+                        Vector3 sc = lb.localScale;
+                        if (limb.Largest <= 0f || (sc - limb.MeasuredScale).sqrMagnitude > 1e-4f)
+                        {
+                            limb.MeasuredScale = sc; limb.Largest = 0f; Array.Clear(limb.Radius, 0, limb.Radius.Length);
+                            natNeedMeasure = true;
+                        }
+                    }
+                    else if (limb.Largest <= 0f) natNeedMeasure = true;
                 }
                 if (natNeedMeasure)
                 {
@@ -560,7 +572,17 @@ namespace SkirtGuard
                 limb.S00 = lm.m00; limb.S01 = lm.m01; limb.S02 = lm.m02;
                 limb.S10 = lm.m10; limb.S11 = lm.m11; limb.S12 = lm.m12;
                 limb.S20 = lm.m20; limb.S21 = lm.m21; limb.S22 = lm.m22;
-                if (limb.Largest <= 0f) needMeasure = true;
+                Transform lb = bodyBones[limb.Bone];
+                if (lb != null)
+                {
+                    Vector3 sc = lb.localScale;
+                    if (limb.Largest <= 0f || (sc - limb.MeasuredScale).sqrMagnitude > 1e-4f)
+                    {
+                        limb.MeasuredScale = sc; limb.Largest = 0f; Array.Clear(limb.Radius, 0, limb.Radius.Length);
+                        needMeasure = true;
+                    }
+                }
+                else if (limb.Largest <= 0f) needMeasure = true;
             }
             if (needMeasure)
             {
@@ -1027,9 +1049,12 @@ namespace SkirtGuard
         {
             tx = ty = tz = 0; float x = c.Px[i], y = c.Py[i], z = c.Pz[i]; int held = c.Wrap[i]; c.Wrap[i] = 0;
             int limbCount = limbs.Count;
+            int bestL = -1;
+            float bestScore = 1e9f;
+            float bestDx = 0f, bestDy = 0f, bestDz = 0f, bestThick = 0f, bestDSq = 0f, bestSx = 0f, bestSy = 0f, bestSz = 0f, bestDot = 0f;
             for (int l = 0; l < limbCount; l++)
             {
-                bool mine = held == l + 1; if (held > 0 && !mine) continue;
+                bool mine = held == l + 1;
                 Limb m = limbs[l];
                 float dx = x - m.Pax, dy = y - m.Pay, dz = z - m.Paz;
                 float t = (dx * m.Ax + dy * m.Ay + dz * m.Az) * m.InvLengthSq;
@@ -1038,23 +1063,42 @@ namespace SkirtGuard
                 dx -= m.Ax * t; dy -= m.Ay * t; dz -= m.Az * t;
                 int slice = (int)(t * 8f); if (slice < 0) slice = 0; else if (slice > 7) slice = 7;
                 float thick = m.Radius[slice];
+                if (thick <= 1e-5f) continue;
                 float dSq = dx * dx + dy * dy + dz * dz;
-                float maxR = thick * (mine ? 1.5f : 1.15f);
+                float maxR = thick * (mine ? 1.25f : 1.02f);
                 if (dSq > maxR * maxR) continue;
                 float sx, sy, sz; if (!Outward(c, i, m, out sx, out sy, out sz)) continue;
-                float dot = dx * sx + dy * sy + dz * sz; if (dot > thick * (mine ? .1f : -.25f)) continue;
-                float d = (float)Math.Sqrt(dSq);
-                float ux = dx - (dot < 0 ? 2 * dot * sx : 0), uy = dy - (dot < 0 ? 2 * dot * sy : 0), uz = dz - (dot < 0 ? 2 * dot * sz : 0);
-                float blend = d < thick ? d / thick : 1f;
-                float ulSq = ux * ux + uy * uy + uz * uz;
-                if (ulSq > 1e-12f) { float invU = blend / (float)Math.Sqrt(ulSq); float ob = 1f - blend; ux = ux * invU + sx * ob; uy = uy * invU + sy * ob; uz = uz * invU + sz * ob; } else { ux = sx; uy = sy; uz = sz; }
-                ulSq = ux * ux + uy * uy + uz * uz;
-                if (ulSq < 1e-10f) { ux = sx; uy = sy; uz = sz; } else { float invU = 1f / (float)Math.Sqrt(ulSq); ux *= invU; uy *= invU; uz *= invU; }
-                float qx = x - dx + ux * thick, qy = y - dy + uy * thick, qz = z - dz + uz * thick, height; int hit;
-                if (Skin(qx, qy, qz, ux, uy, uz, 2, out hit, out height)) { float back = c.Gap[i] + gapSkin - height; int hp = hit * 6; qx += gridPts[hp + 3] * back; qy += gridPts[hp + 4] * back; qz += gridPts[hp + 5] * back; }
-                tx = qx - x; ty = qy - y; tz = qz - z; c.Wrap[i] = l + 1; return true;
+                float dot = dx * sx + dy * sy + dz * sz; if (dot > thick * (mine ? .05f : -.25f)) continue;
+                float ratio = (float)Math.Sqrt(dSq) / thick;
+                float score = mine ? ratio * .85f : ratio;
+                if (score < bestScore)
+                {
+                    bestScore = score; bestL = l;
+                    bestDx = dx; bestDy = dy; bestDz = dz; bestThick = thick; bestDSq = dSq;
+                    bestSx = sx; bestSy = sy; bestSz = sz; bestDot = dot;
+                }
             }
-            return false;
+            if (bestL < 0) return false;
+            float d = (float)Math.Sqrt(bestDSq);
+            float ux = bestDx - (bestDot < 0 ? 2 * bestDot * bestSx : 0), uy = bestDy - (bestDot < 0 ? 2 * bestDot * bestSy : 0), uz = bestDz - (bestDot < 0 ? 2 * bestDot * bestSz : 0);
+            float blend = d < bestThick ? d / bestThick : 1f;
+            float ulSq = ux * ux + uy * uy + uz * uz;
+            if (ulSq > 1e-12f) { float invU = blend / (float)Math.Sqrt(ulSq); float ob = 1f - blend; ux = ux * invU + bestSx * ob; uy = uy * invU + bestSy * ob; uz = uz * invU + bestSz * ob; } else { ux = bestSx; uy = bestSy; uz = bestSz; }
+            ulSq = ux * ux + uy * uy + uz * uz;
+            if (ulSq < 1e-10f) { ux = bestSx; uy = bestSy; uz = bestSz; } else { float invU = 1f / (float)Math.Sqrt(ulSq); ux *= invU; uy *= invU; uz *= invU; }
+            float qx = x - bestDx + ux * bestThick, qy = y - bestDy + uy * bestThick, qz = z - bestDz + uz * bestThick, height; int hit;
+            if (Skin(qx, qy, qz, ux, uy, uz, 2, out hit, out height))
+            {
+                float back = c.Gap[i] + gapSkin - height;
+                if (back > MaxSkinBack) back = MaxSkinBack; else if (back < -MaxSkinBack) back = -MaxSkinBack;
+                int hp = hit * 6; qx += gridPts[hp + 3] * back; qy += gridPts[hp + 4] * back; qz += gridPts[hp + 5] * back;
+            }
+            tx = qx - x; ty = qy - y; tz = qz - z;
+            float maxD = bestThick * 2.1f + .02f;
+            if (maxD > MaxWorldDisp) maxD = MaxWorldDisp;
+            float tSq = tx * tx + ty * ty + tz * tz;
+            if (tSq > maxD * maxD) { float sc = maxD / (float)Math.Sqrt(tSq); tx *= sc; ty *= sc; tz *= sc; }
+            c.Wrap[i] = bestL + 1; return true;
         }
 
         unsafe void PushMiddlesRange(Cloth c, int startIdx, int endIdx, float margin, bool first, List<MidHit> outHits)
@@ -1275,9 +1319,12 @@ namespace SkirtGuard
 
         void Shift(Cloth c, int i, int hit, float by)
         {
+            if (by > MaxMidShift) by = MaxMidShift; else if (by < 0f) return;
             int hp = hit * 6;
             float nx = gridPts[hp + 3], ny = gridPts[hp + 4], nz = gridPts[hp + 5];
             float dx = c.Dx[i] + nx * by, dy = c.Dy[i] + ny * by, dz = c.Dz[i] + nz * by;
+            float dSq = dx * dx + dy * dy + dz * dz;
+            if (dSq > MaxWorldDisp * MaxWorldDisp) { float sc = MaxWorldDisp / (float)Math.Sqrt(dSq); dx *= sc; dy *= sc; dz *= sc; }
             c.Dx[i] = dx; c.Dy[i] = dy; c.Dz[i] = dz;
             c.Wx[i] = c.Px[i] + dx; c.Wy[i] = c.Py[i] + dy; c.Wz[i] = c.Pz[i] + dz;
             c.Nx[i] = nx; c.Ny[i] = ny; c.Nz[i] = nz; c.Held[i] = true; c.Need[i] = dx * nx + dy * ny + dz * nz;
@@ -1659,11 +1706,11 @@ namespace SkirtGuard
                         float ulSq = ux * ux + uy * uy + uz * uz;
                         if (ulSq < 1e-10f) { ux = sx; uy = sy; uz = sz; } else { float invU = 1f / (float)Math.Sqrt(ulSq); ux *= invU; uy *= invU; uz *= invU; }
                         float qx = axisX + ux * thick, qy = axisY + uy * thick, qz = axisZ + uz * thick;
-                        if (Skin(qx, qy, qz, ux, uy, uz, 2, out hit, out height)) { float back = gap - height; float* hp2 = gp + hit * 6; qx += hp2[3] * back; qy += hp2[4] * back; qz += hp2[5] * back; }
+                        if (Skin(qx, qy, qz, ux, uy, uz, 2, out hit, out height)) { float back = gap - height; if (back > MaxSkinBack) back = MaxSkinBack; else if (back < -MaxSkinBack) back = -MaxSkinBack; float* hp2 = gp + hit * 6; qx += hp2[3] * back; qy += hp2[4] * back; qz += hp2[5] * back; }
                         nx = qx - x; ny = qy - y; nz = qz - z;
                         float gSq = nx * nx + ny * ny + nz * nz;
                         if (gSq < 1e-12f) skipHeld = true;
-                        else { gone = (float)Math.Sqrt(gSq); float invG = 1f / gone; nx *= invG; ny *= invG; nz *= invG; }
+                        else { gone = (float)Math.Sqrt(gSq); float invG = 1f / gone; nx *= invG; ny *= invG; nz *= invG; if (gone > MaxWorldDisp) gone = MaxWorldDisp; }
                     }
                     else if (found && height < gap && height > -Reach)
                     {
@@ -1682,6 +1729,8 @@ namespace SkirtGuard
                     }
                     if (first && gone > gap + .001f) { underCount++; float dep = gone - gap; if (dep > deepest) deepest = dep; }
                     float ndx = Dx[i] + nx * gone, ndy = Dy[i] + ny * gone, ndz = Dz[i] + nz * gone;
+                    float ndSq = ndx * ndx + ndy * ndy + ndz * ndz;
+                    if (ndSq > MaxWorldDisp * MaxWorldDisp) { float sc = MaxWorldDisp / (float)Math.Sqrt(ndSq); ndx *= sc; ndy *= sc; ndz *= sc; }
                     Nx[i] = nx; Ny[i] = ny; Nz[i] = nz; Dx[i] = ndx; Dy[i] = ndy; Dz[i] = ndz;
                     Need[i] = ndx * nx + ndy * ny + ndz * nz; Held[i] = true; lastHit[i] = true; hits++;
                     float wxn = Px[i] + ndx, wyn = Py[i] + ndy, wzn = Pz[i] + ndz;
@@ -1735,14 +1784,58 @@ namespace SkirtGuard
             for (int k = 0; k < count; k++)
             {
                 float x = Dx[k], y = Dy[k], z = Dz[k];
-                if (x * x + y * y + z * z < 1e-12f) { Tx[k] = Ty[k] = Tz[k] = 0f; continue; }
+                float dSq = x * x + y * y + z * z;
+                if (!(dSq >= 1e-12f) || float.IsInfinity(dSq)) { Tx[k] = Ty[k] = Tz[k] = 0f; continue; }
                 int o = k * 9; float a = M[o], b = M[o + 1], d = M[o + 2], e = M[o + 3], f = M[o + 4], g = M[o + 5], h = M[o + 6], i = M[o + 7], j = M[o + 8];
+                float sSq = (a * a + b * b + d * d + e * e + f * f + g * g + h * h + i * i + j * j) * (1f / 3f);
+                if (!(sSq >= 1e-8f) || float.IsInfinity(sSq)) { Tx[k] = Ty[k] = Tz[k] = 0f; continue; }
+                float s = (float)Math.Sqrt(sSq);
                 float A = f * j - g * i, B = g * h - e * j, C = e * i - f * h, det = a * A + b * B + d * C;
-                if (det > -1e-9f && det < 1e-9f) { Tx[k] = Ty[k] = Tz[k] = 0f; continue; }
-                det = 1f / det;
-                Tx[k] = (A * x + (d * i - b * j) * y + (b * g - d * f) * z) * det;
-                Ty[k] = (B * x + (a * j - d * h) * y + (d * e - a * g) * z) * det;
-                Tz[k] = (C * x + (b * h - a * i) * y + (a * f - b * e) * z) * det;
+                float minDet = 0.15f * sSq * s;
+                float hx, hy, hz;
+                if (det >= minDet || det <= -minDet)
+                {
+                    float invDet = 1f / det;
+                    hx = (A * x + (d * i - b * j) * y + (b * g - d * f) * z) * invDet;
+                    hy = (B * x + (a * j - d * h) * y + (d * e - a * g) * z) * invDet;
+                    hz = (C * x + (b * h - a * i) * y + (a * f - b * e) * z) * invDet;
+                }
+                else
+                {
+                    // Near-singular blended skin matrix (sharp bone bend/twist): solve damped least squares (M^T M + lam I) H = M^T D.
+                    float lam = 0.05f * sSq;
+                    float n00 = a * a + e * e + h * h + lam;
+                    float n01 = a * b + e * f + h * i;
+                    float n02 = a * d + e * g + h * j;
+                    float n11 = b * b + f * f + i * i + lam;
+                    float n12 = b * d + f * g + i * j;
+                    float n22 = d * d + g * g + j * j + lam;
+                    float rx = a * x + e * y + h * z;
+                    float ry = b * x + f * y + i * z;
+                    float rz = d * x + g * y + j * z;
+                    float c00 = n11 * n22 - n12 * n12;
+                    float c01 = n02 * n12 - n01 * n22;
+                    float c02 = n01 * n12 - n02 * n11;
+                    float c11 = n00 * n22 - n02 * n02;
+                    float c12 = n01 * n02 - n00 * n12;
+                    float c22 = n00 * n11 - n01 * n01;
+                    float ndet = n00 * c00 + n01 * c01 + n02 * c02;
+                    if (ndet > 1e-18f)
+                    {
+                        float invN = 1f / ndet;
+                        hx = (c00 * rx + c01 * ry + c02 * rz) * invN;
+                        hy = (c01 * rx + c11 * ry + c12 * rz) * invN;
+                        hz = (c02 * rx + c12 * ry + c22 * rz) * invN;
+                    }
+                    else { hx = hy = hz = 0f; }
+                }
+                float hSq = hx * hx + hy * hy + hz * hz;
+                float maxH = 2.5f * (float)Math.Sqrt(dSq) / s;
+                float hardH = 0.25f / s;
+                if (maxH > hardH) maxH = hardH;
+                if (!(hSq >= 0f) || float.IsInfinity(hSq)) { hx = hy = hz = 0f; }
+                else if (hSq > maxH * maxH) { float sc = maxH / (float)Math.Sqrt(hSq); hx *= sc; hy *= sc; hz *= sc; }
+                Tx[k] = hx; Ty[k] = hy; Tz[k] = hz;
             }
             Vector3[] rest = c.Rest, output = c.Output;
             int[] pointOf = c.PointOf;

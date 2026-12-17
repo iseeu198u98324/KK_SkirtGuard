@@ -206,7 +206,10 @@ namespace SkirtGuard.Core
                 int stepPasses = passesPerStep + (step <= extraPasses ? 1 : 0);
                 for (int iteration = 0; iteration < stepPasses; iteration++)
                 {
-                    for (int l = 0; l < Links.Length; l++) SolveLink(Links[l]);
+                    if ((iteration & 1) == 0)
+                        for (int l = 0; l < Links.Length; l++) SolveLink(Links[l]);
+                    else
+                        for (int l = Links.Length - 1; l >= 0; l--) SolveLink(Links[l]);
                     Collide(t,false);
                 }
             }

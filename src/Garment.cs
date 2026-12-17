@@ -343,7 +343,7 @@ namespace SkirtGuard
             if (reset && steps == 0) steps = 1;
             if (steps == 0)
             {
-                for (int i = 0; i < boneCount; i++) if (Bones[i].Simulated) { Bones[i].Carry(); Bones[i].Accessor.Apply(Bones[i].Component); }
+                for (int i = 0; i < boneCount; i++) if (Bones[i].Simulated) { Bones[i].Carry(); Bones[i].ResetTransformsForApply(); Bones[i].Accessor.Apply(Bones[i].Component); }
                 ClearDrawn();
                 return false;
             }
@@ -547,10 +547,22 @@ namespace SkirtGuard
             if (!draped) { for (int i = 0; i < Solver.Deficit.Length; i++) Solver.Deficit[i] = 0; Solver.Outward = new V3[0]; }
             Solver.UseOutward = Tuning.Active.OneSide;
             // Precompute link rest lengths once per frame from cached references.
+            // For seam links (TensionOnly), allow the draped ring circumference around the body
+            // so thicker bodies or wide stances do not fight the colliders and twist the skirt.
             for (int i = 0; i < Bones.Count; i++) Bones[i].Read(Solver.Nodes);
+            bool hasDraped = draped && drapedPose.Length == Solver.Nodes.Length;
             for (int i = 0; i < Solver.Links.Length; i++)
             {
-                Link link = Solver.Links[i]; link.Length = (Solver.Nodes[link.A].Reference - Solver.Nodes[link.B].Reference).Length * (link.Bending ? link.Rest : 1f); Solver.Links[i] = link;
+                Link link = Solver.Links[i];
+                float refLen = (Solver.Nodes[link.A].Reference - Solver.Nodes[link.B].Reference).Length;
+                if (link.Bending) link.Length = refLen * link.Rest;
+                else if (link.TensionOnly && hasDraped)
+                {
+                    float drapeLen = (drapedPose[link.A] - drapedPose[link.B]).Length;
+                    link.Length = drapeLen > refLen ? drapeLen : refLen;
+                }
+                else link.Length = refLen;
+                Solver.Links[i] = link;
             }
             for (int step = 0; step < pendingSteps; step++)
             {
@@ -785,9 +797,19 @@ namespace SkirtGuard
             for(int i=0;i<surfaceNodes.Length;i++) if(surfaceNodes[i]) Solver.Nodes[i].Radius=0;
             for (int i = 0; i < Colliders.Count; i++) Solver.Colliders[i] = Colliders[i].Sample(reset);
             Solver.Margin = margin; Solver.Strength = strength;
+            bool hasDraped = draped && drapedPose.Length == Solver.Nodes.Length;
             for (int i = 0; i < Solver.Links.Length; i++)
             {
-                Link link = Solver.Links[i]; link.Length = (Solver.Nodes[link.A].Reference - Solver.Nodes[link.B].Reference).Length*(link.Bending?link.Rest:1); Solver.Links[i] = link;
+                Link link = Solver.Links[i];
+                float refLen = (Solver.Nodes[link.A].Reference - Solver.Nodes[link.B].Reference).Length;
+                if (link.Bending) link.Length = refLen * link.Rest;
+                else if (link.TensionOnly && hasDraped)
+                {
+                    float drapeLen = (drapedPose[link.A] - drapedPose[link.B]).Length;
+                    link.Length = drapeLen > refLen ? drapeLen : refLen;
+                }
+                else link.Length = refLen;
+                Solver.Links[i] = link;
             }
             for (int i = 0; i < Solver.Sides.Length; i++)
             {

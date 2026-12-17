@@ -128,6 +128,7 @@ namespace SkirtGuard
         // Cached per-frame reference transforms and port inputs (read on main thread, consumed on worker).
         Matrix4x4[] refMatrices = new Matrix4x4[0];
         Vector3[] refPositions = new Vector3[0];
+        Vector3[] livePositions = new Vector3[0];
         Vector3[] cachedLocalScales = new Vector3[0];
         Vector3[] cachedInitPos = new Vector3[0];
         Quaternion[] cachedInitRot = new Quaternion[0];
@@ -154,7 +155,7 @@ namespace SkirtGuard
             Accessor = BoneAccess.For(component.GetType()); Root = Accessor.Root(component);
             IList particles = Accessor.Particles(component);
             Particles = new object[particles.Count]; Transforms = new Transform[particles.Count]; Parents = new int[particles.Count];
-            refMatrices = new Matrix4x4[particles.Count]; refPositions = new Vector3[particles.Count]; cachedLocalScales = new Vector3[particles.Count]; directParent = new bool[particles.Count];
+            refMatrices = new Matrix4x4[particles.Count]; refPositions = new Vector3[particles.Count]; livePositions = new Vector3[particles.Count]; cachedLocalScales = new Vector3[particles.Count]; directParent = new bool[particles.Count];
             cachedInitPos = new Vector3[particles.Count]; cachedInitRot = new Quaternion[particles.Count]; cachedInitTrs = new Matrix4x4[particles.Count]; initTrsValid = new bool[particles.Count];
             for (int i = 0; i < Particles.Length; i++)
             {
@@ -218,7 +219,15 @@ namespace SkirtGuard
             Dictionary<Transform, Matrix4x4> parentMatrixCache)
         {
             int count = Particles.Length;
-            ResetTransformsForApply();
+            if (!Simulated)
+            {
+                for (int i = 0; i < count; i++)
+                    livePositions[i] = Transforms[i] != null ? Transforms[i].position : Reference(i);
+            }
+            else
+            {
+                ResetTransformsForApply();
+            }
             refsNeedMath = false;
             if (RootParentDirect && RootParent != null)
             {
@@ -511,7 +520,7 @@ namespace SkirtGuard
                 }
                 else
                 {
-                    Vector3 current = Transforms[i] != null ? Transforms[i].position : Reference(i);
+                    Vector3 current = refsCached ? livePositions[i] : (Transforms[i] != null ? Transforms[i].position : Reference(i));
                     pos = prev = Convert.ToV(current);
                 }
                 output[Offset + i] = new Node {

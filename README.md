@@ -2,7 +2,7 @@
 
 **Stops skirts from clipping through the legs in Koikatsu, the character maker and CharaStudio.**
 
-### [Download version 0.7.0](https://github.com/iseeu198u98324/KK_SkirtGuard/releases/download/v0.7.0/KK_SkirtGuard-0.7.0.zip)
+### [Download version 0.7.1](https://github.com/iseeu198u98324/KK_SkirtGuard/releases/download/v0.7.1/KK_SkirtGuard-0.7.1.zip)
 
 ![The same dance with SkirtGuard off and on](media/preview.gif)
 

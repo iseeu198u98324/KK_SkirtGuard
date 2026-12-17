@@ -595,6 +595,70 @@ static class Program
             V3 y = Drape.Fall(pv, x, .1f, 1f, centre, Gravity, 10f);
             Check(y.Finite && y.X > pv.X + .05f, "straight-up hem did not fall outward: " + y.X);
         });
+        Run("Thick body ring with draped seam lengths does not corkscrew twist", delegate {
+            // 8 chains of 3 nodes around a thick hip/pelvis capsule (r=0.145) wider than rest ring (r=0.11..0.13).
+            int chains = 8, segs = 3, total = chains * segs;
+            V3[] rest = new V3[total], draped = new V3[total];
+            int[] parents = new int[total];
+            for (int c = 0; c < chains; c++)
+            {
+                double ang = c * System.Math.PI * 2.0 / chains;
+                float ca = (float)System.Math.Cos(ang), sa = (float)System.Math.Sin(ang);
+                for (int s = 0; s < segs; s++)
+                {
+                    int idx = c * segs + s;
+                    float rad = 0.11f + s * 0.01f;
+                    rest[idx] = new V3(ca * rad, 0.30f - s * 0.10f, sa * rad);
+                    parents[idx] = s == 0 ? -1 : idx - 1;
+                }
+            }
+            Capsule hips = new Capsule { A = new V3(0, 0.22f, 0), B = new V3(0, 0.05f, 0), Radius = 0.145f };
+            hips.OldA = hips.A; hips.OldB = hips.B;
+            Capsule[] caps = new[] { hips };
+            float[] deficit = new float[total];
+            Drape.Resolve(rest, parents, caps, new float[total], 0.006f, 0.004f, null, draped, deficit);
+            Solver solver = new Solver {
+                Nodes = new Node[total], Parents = parents, Colliders = caps,
+                Deficit = deficit, Outward = new V3[total], UseOutward = true,
+                Margin = 0.004f, Strength = 1f, Iterations = 6, Substeps = 1,
+                IncludePanelCollision = false, UseSeams = true, UseBending = false
+            };
+            Drape.Sides(draped, caps, solver.Outward);
+            System.Collections.Generic.List<Link> links = new System.Collections.Generic.List<Link>();
+            for (int c = 0; c < chains; c++)
+            {
+                int next = (c + 1) % chains;
+                for (int s = 1; s < segs; s++)
+                {
+                    int a = c * segs + s, b = next * segs + s;
+                    float refLen = (rest[a] - rest[b]).Length;
+                    float drapeLen = (draped[a] - draped[b]).Length;
+                    links.Add(new Link { A = a, B = b, Length = drapeLen > refLen ? drapeLen : refLen, Strength = 0.7f, TensionOnly = true });
+                }
+                for (int s = 1; s < segs; s++)
+                {
+                    int p = c * segs + s - 1, q = c * segs + s;
+                    links.Add(new Link { A = p, B = q, Length = (rest[q] - rest[p]).Length, Strength = 1f });
+                }
+            }
+            solver.Links = links.ToArray();
+            for (int i = 0; i < total; i++)
+                solver.Nodes[i] = new Node { Position = draped[i], Previous = draped[i], Reference = rest[i], InverseMass = parents[i] >= 0 ? 1f : 0f };
+            for (int frame = 0; frame < 120; frame++) solver.Solve();
+            float maxTwistDeg = 0f;
+            for (int c = 0; c < chains; c++)
+            {
+                int tip = c * segs + (segs - 1);
+                double a0 = System.Math.Atan2(rest[tip].Z, rest[tip].X);
+                double a1 = System.Math.Atan2(solver.Nodes[tip].Position.Z, solver.Nodes[tip].Position.X);
+                double diff = a1 - a0;
+                while (diff > System.Math.PI) diff -= System.Math.PI * 2.0;
+                while (diff < -System.Math.PI) diff += System.Math.PI * 2.0;
+                float deg = (float)System.Math.Abs(diff * 180.0 / System.Math.PI);
+                if (deg > maxTwistDeg) maxTwistDeg = deg;
+            }
+            Check(maxTwistDeg < 2.0f, "thick ring twisted by " + maxTwistDeg.ToString("F2") + " deg");
+        });
         Console.WriteLine(passed + " passed; " + failed + " failed"); return failed == 0 ? 0 : 1;
     }
 }

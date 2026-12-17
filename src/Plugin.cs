@@ -19,7 +19,7 @@ namespace SkirtGuard
     public sealed class Plugin : BaseUnityPlugin
     {
         public const string Guid = "hkk.koikatsu.skirtguard";
-        public const string Version = "0.7.0";
+        public const string Version = "0.7.1";
         public static Plugin Instance;
         internal static ManualLogSource Log;
         internal static ConfigEntry<bool> EnabledSetting, ShowColliders;

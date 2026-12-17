@@ -41,6 +41,9 @@ static constexpr float kCell = 0.025f;
 static constexpr float kInvCell = 1.0f / kCell;
 static constexpr float kCellSq = kCell * kCell;
 static constexpr float kReach = 0.05f;
+static constexpr float kMaxSkinBack = 0.03f;
+static constexpr float kMaxWorldDisp = 0.20f;
+static constexpr float kMaxMidShift = 0.06f;
 
 static constexpr int kSkinChunkSize = 256;
 static constexpr int kPushChunkSize = 256;
@@ -554,9 +557,12 @@ static inline bool around_pt(const SgBody& b, SgCloth& c, int32_t i, float& tx, 
     c.wrap[i] = 0;
     const int32_t lc = b.limbCount;
     const SgLimb* limbs = b.limbs.data();
+    int32_t bestL = -1;
+    float bestScore = 1e9f;
+    float bestDx = 0.0f, bestDy = 0.0f, bestDz = 0.0f, bestThick = 0.0f, bestDSq = 0.0f;
+    float bestSx = 0.0f, bestSy = 0.0f, bestSz = 0.0f, bestDot = 0.0f;
     for (int32_t l = 0; l < lc; l++) {
         bool mine = (held == l + 1);
-        if (held > 0 && !mine) continue;
         const SgLimb& m = limbs[l];
         float dx = x - m.pax, dy = y - m.pay, dz = z - m.paz;
         float t = (dx * m.ax + dy * m.ay + dz * m.az) * m.invLenSq;
@@ -566,45 +572,61 @@ static inline bool around_pt(const SgBody& b, SgCloth& c, int32_t i, float& tx, 
         int32_t slice = static_cast<int32_t>(t * 8.0f);
         if (slice < 0) slice = 0; else if (slice > 7) slice = 7;
         float thick = m.radius[slice];
+        if (thick <= 1e-5f) continue;
         float dSq = dx * dx + dy * dy + dz * dz;
-        float maxR = thick * (mine ? 1.5f : 1.15f);
+        float maxR = thick * (mine ? 1.25f : 1.02f);
         if (dSq > maxR * maxR) continue;
         float sx, sy, sz;
         if (!outward_dir(b, c, i, &m, sx, sy, sz)) continue;
         float dot = dx * sx + dy * sy + dz * sz;
-        if (dot > thick * (mine ? 0.1f : -0.25f)) continue;
-        float d = std::sqrt(dSq);
-        float ux = dx - (dot < 0 ? 2.0f * dot * sx : 0.0f);
-        float uy = dy - (dot < 0 ? 2.0f * dot * sy : 0.0f);
-        float uz = dz - (dot < 0 ? 2.0f * dot * sz : 0.0f);
-        float blend = d < thick ? d / thick : 1.0f;
-        float ulSq = ux * ux + uy * uy + uz * uz;
-        if (ulSq > 1e-12f) {
-            float invU = blend / std::sqrt(ulSq);
-            float ob = 1.0f - blend;
-            ux = ux * invU + sx * ob; uy = uy * invU + sy * ob; uz = uz * invU + sz * ob;
-        } else {
-            ux = sx; uy = sy; uz = sz;
+        if (dot > thick * (mine ? 0.05f : -0.25f)) continue;
+        float ratio = std::sqrt(dSq) / thick;
+        float score = mine ? ratio * 0.85f : ratio;
+        if (score < bestScore) {
+            bestScore = score; bestL = l;
+            bestDx = dx; bestDy = dy; bestDz = dz; bestThick = thick; bestDSq = dSq;
+            bestSx = sx; bestSy = sy; bestSz = sz; bestDot = dot;
         }
-        ulSq = ux * ux + uy * uy + uz * uz;
-        if (ulSq < 1e-10f) { ux = sx; uy = sy; uz = sz; }
-        else { float invU = 1.0f / std::sqrt(ulSq); ux *= invU; uy *= invU; uz *= invU; }
-        float qx = x - dx + ux * thick, qy = y - dy + uy * thick, qz = z - dz + uz * thick;
-        int32_t hit; float height;
-        if (skin_query(b, qx, qy, qz, ux, uy, uz, 2, 1e9f, hit, height)) {
-            float back = c.gap[i] + b.gapSkin - height;
-            qx += b.gnxA[hit] * back; qy += b.gnyA[hit] * back; qz += b.gnzA[hit] * back;
-        }
-        tx = qx - x; ty = qy - y; tz = qz - z;
-        c.wrap[i] = l + 1;
-        return true;
     }
-    return false;
+    if (bestL < 0) return false;
+    float d = std::sqrt(bestDSq);
+    float ux = bestDx - (bestDot < 0 ? 2.0f * bestDot * bestSx : 0.0f);
+    float uy = bestDy - (bestDot < 0 ? 2.0f * bestDot * bestSy : 0.0f);
+    float uz = bestDz - (bestDot < 0 ? 2.0f * bestDot * bestSz : 0.0f);
+    float blend = d < bestThick ? d / bestThick : 1.0f;
+    float ulSq = ux * ux + uy * uy + uz * uz;
+    if (ulSq > 1e-12f) {
+        float invU = blend / std::sqrt(ulSq);
+        float ob = 1.0f - blend;
+        ux = ux * invU + bestSx * ob; uy = uy * invU + bestSy * ob; uz = uz * invU + bestSz * ob;
+    } else {
+        ux = bestSx; uy = bestSy; uz = bestSz;
+    }
+    ulSq = ux * ux + uy * uy + uz * uz;
+    if (ulSq < 1e-10f) { ux = bestSx; uy = bestSy; uz = bestSz; }
+    else { float invU = 1.0f / std::sqrt(ulSq); ux *= invU; uy *= invU; uz *= invU; }
+    float qx = x - bestDx + ux * bestThick, qy = y - bestDy + uy * bestThick, qz = z - bestDz + uz * bestThick;
+    int32_t hit; float height;
+    if (skin_query(b, qx, qy, qz, ux, uy, uz, 2, 1e9f, hit, height)) {
+        float back = c.gap[i] + b.gapSkin - height;
+        if (back > kMaxSkinBack) back = kMaxSkinBack; else if (back < -kMaxSkinBack) back = -kMaxSkinBack;
+        qx += b.gnxA[hit] * back; qy += b.gnyA[hit] * back; qz += b.gnzA[hit] * back;
+    }
+    tx = qx - x; ty = qy - y; tz = qz - z;
+    float maxD = bestThick * 2.1f + 0.02f;
+    if (maxD > kMaxWorldDisp) maxD = kMaxWorldDisp;
+    float tSq = tx * tx + ty * ty + tz * tz;
+    if (tSq > maxD * maxD) { float sc = maxD / std::sqrt(tSq); tx *= sc; ty *= sc; tz *= sc; }
+    c.wrap[i] = bestL + 1;
+    return true;
 }
 
 static inline void shift_pt(const SgBody& b, SgCloth& c, int32_t i, int32_t hit, float by) {
+    if (by > kMaxMidShift) by = kMaxMidShift; else if (by < 0.0f) return;
     float nx = b.gnxA[hit], ny = b.gnyA[hit], nz = b.gnzA[hit];
     float dx = c.dx[i] + nx * by, dy = c.dy[i] + ny * by, dz = c.dz[i] + nz * by;
+    float dSq = dx * dx + dy * dy + dz * dz;
+    if (dSq > kMaxWorldDisp * kMaxWorldDisp) { float sc = kMaxWorldDisp / std::sqrt(dSq); dx *= sc; dy *= sc; dz *= sc; }
     c.dx[i] = dx; c.dy[i] = dy; c.dz[i] = dz;
     c.wx[i] = c.px[i] + dx; c.wy[i] = c.py[i] + dy; c.wz[i] = c.pz[i] + dz;
     c.nx[i] = nx; c.ny[i] = ny; c.nz[i] = nz;
@@ -884,12 +906,13 @@ static void task_push_chunk(int32_t ci, void*) {
             float qx = axisX + ux * thick, qy = axisY + uy * thick, qz = axisZ + uz * thick;
             if (skin_query(body, qx, qy, qz, ux, uy, uz, 2, 1e9f, hit, height)) {
                 float back = gap - height;
+                if (back > kMaxSkinBack) back = kMaxSkinBack; else if (back < -kMaxSkinBack) back = -kMaxSkinBack;
                 qx += body.gnxA[hit] * back; qy += body.gnyA[hit] * back; qz += body.gnzA[hit] * back;
             }
             nx = qx - x; ny = qy - y; nz = qz - z;
             float gSq = nx * nx + ny * ny + nz * nz;
             if (gSq < 1e-12f) { skipHeld = true; }
-            else { gone = std::sqrt(gSq); float invG = 1.0f / gone; nx *= invG; ny *= invG; nz *= invG; }
+            else { gone = std::sqrt(gSq); float invG = 1.0f / gone; nx *= invG; ny *= invG; nz *= invG; if (gone > kMaxWorldDisp) gone = kMaxWorldDisp; }
         } else if (found && height < gap && height > -kReach) {
             float ex = x - body.gxA[hit], ey = y - body.gyA[hit], ez = z - body.gzA[hit];
             if (ex * ex + ey * ey + ez * ez - height * height > kCellSq) { skipHeld = true; }
@@ -913,6 +936,8 @@ static void task_push_chunk(int32_t ci, void*) {
             if (dep > deepest) deepest = dep;
         }
         float ndx = Dx[i] + nx * gone, ndy = Dy[i] + ny * gone, ndz = Dz[i] + nz * gone;
+        float ndSq = ndx * ndx + ndy * ndy + ndz * ndz;
+        if (ndSq > kMaxWorldDisp * kMaxWorldDisp) { float sc = kMaxWorldDisp / std::sqrt(ndSq); ndx *= sc; ndy *= sc; ndz *= sc; }
         Nx[i] = nx; Ny[i] = ny; Nz[i] = nz;
         Dx[i] = ndx; Dy[i] = ndy; Dz[i] = ndz;
         Need[i] = ndx * nx + ndy * ny + ndz * nz;
@@ -1170,15 +1195,55 @@ static void task_write_cloth(int32_t ci, void*) {
     const int32_t count = c.count;
     for (int32_t k = 0; k < count; k++) {
         float x = Dx[k], y = Dy[k], z = Dz[k];
-        if (x * x + y * y + z * z < 1e-12f) { Tx[k] = Ty[k] = Tz[k] = 0.0f; continue; }
+        float dSq = x * x + y * y + z * z;
+        if (!(dSq >= 1e-12f) || !std::isfinite(dSq)) { Tx[k] = Ty[k] = Tz[k] = 0.0f; continue; }
         int32_t o = k * 9;
         float a = M[o], b = M[o + 1], d = M[o + 2], e = M[o + 3], f = M[o + 4], g = M[o + 5], h = M[o + 6], ii = M[o + 7], j = M[o + 8];
+        float sSq = (a * a + b * b + d * d + e * e + f * f + g * g + h * h + ii * ii + j * j) * (1.0f / 3.0f);
+        if (!(sSq >= 1e-8f) || !std::isfinite(sSq)) { Tx[k] = Ty[k] = Tz[k] = 0.0f; continue; }
+        float s = std::sqrt(sSq);
         float A = f * j - g * ii, B = g * h - e * j, C = e * ii - f * h, det = a * A + b * B + d * C;
-        if (det > -1e-9f && det < 1e-9f) { Tx[k] = Ty[k] = Tz[k] = 0.0f; continue; }
-        det = 1.0f / det;
-        Tx[k] = (A * x + (d * ii - b * j) * y + (b * g - d * f) * z) * det;
-        Ty[k] = (B * x + (a * j - d * h) * y + (d * e - a * g) * z) * det;
-        Tz[k] = (C * x + (b * h - a * ii) * y + (a * f - b * e) * z) * det;
+        float minDet = 0.15f * sSq * s;
+        float hx, hy, hz;
+        if (det >= minDet || det <= -minDet) {
+            float invDet = 1.0f / det;
+            hx = (A * x + (d * ii - b * j) * y + (b * g - d * f) * z) * invDet;
+            hy = (B * x + (a * j - d * h) * y + (d * e - a * g) * z) * invDet;
+            hz = (C * x + (b * h - a * ii) * y + (a * f - b * e) * z) * invDet;
+        } else {
+            float lam = 0.05f * sSq;
+            float n00 = a * a + e * e + h * h + lam;
+            float n01 = a * b + e * f + h * ii;
+            float n02 = a * d + e * g + h * j;
+            float n11 = b * b + f * f + ii * ii + lam;
+            float n12 = b * d + f * g + ii * j;
+            float n22 = d * d + g * g + j * j + lam;
+            float rx = a * x + e * y + h * z;
+            float ry = b * x + f * y + ii * z;
+            float rz = d * x + g * y + j * z;
+            float c00 = n11 * n22 - n12 * n12;
+            float c01 = n02 * n12 - n01 * n22;
+            float c02 = n01 * n12 - n02 * n11;
+            float c11 = n00 * n22 - n02 * n02;
+            float c12 = n01 * n02 - n00 * n12;
+            float c22 = n00 * n11 - n01 * n01;
+            float ndet = n00 * c00 + n01 * c01 + n02 * c02;
+            if (ndet > 1e-18f) {
+                float invN = 1.0f / ndet;
+                hx = (c00 * rx + c01 * ry + c02 * rz) * invN;
+                hy = (c01 * rx + c11 * ry + c12 * rz) * invN;
+                hz = (c02 * rx + c12 * ry + c22 * rz) * invN;
+            } else {
+                hx = hy = hz = 0.0f;
+            }
+        }
+        float hSq = hx * hx + hy * hy + hz * hz;
+        float maxH = 2.5f * std::sqrt(dSq) / s;
+        float hardH = 0.25f / s;
+        if (maxH > hardH) maxH = hardH;
+        if (!(hSq >= 0.0f) || !std::isfinite(hSq)) { hx = hy = hz = 0.0f; }
+        else if (hSq > maxH * maxH) { float sc = maxH / std::sqrt(hSq); hx *= sc; hy *= sc; hz *= sc; }
+        Tx[k] = hx; Ty[k] = hy; Tz[k] = hz;
     }
     const float* __restrict rest = c.rest.data();
     const int32_t* __restrict pointOf = c.pointOf.data();

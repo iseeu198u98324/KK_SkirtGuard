@@ -675,7 +675,9 @@ struct Garment {
             for (int32_t c : activeCapIdx) sweep_cap(c, prevT, t);
             int32_t sp = passesPerStep + (step <= extraPasses ? 1 : 0);
             for (int32_t it = 0; it < sp; it++) {
-                for (int32_t l = 0; l < lc; l++) {
+                bool forward = ((it & 1) == 0);
+                for (int32_t li = 0; li < lc; li++) {
+                    int32_t l = forward ? li : (lc - 1 - li);
                     const SgLink& lk = links[l];
                     if ((lk.bending && !p.useBending) || (lk.tensionOnly && !p.useSeams)) continue;
                     float wa = nodes[lk.a].invMass, wb = nodes[lk.b].invMass;
@@ -957,7 +959,13 @@ struct Garment {
         const int32_t lc = static_cast<int32_t>(links.size());
         for (int32_t i = 0; i < lc; i++) {
             const SgLink& lk = links[i];
-            linkLen[i] = vlen(refPos[lk.a] - refPos[lk.b]) * (lk.bending ? lk.rest : 1.0f);
+            float refLen = vlen(refPos[lk.a] - refPos[lk.b]);
+            if (lk.bending) linkLen[i] = refLen * lk.rest;
+            else if (lk.tensionOnly && out.draped) {
+                float drapeLen = vlen(drapedPose[lk.a] - drapedPose[lk.b]);
+                linkLen[i] = drapeLen > refLen ? drapeLen : refLen;
+            }
+            else linkLen[i] = refLen;
         }
         const int64_t t1 = qpc_now();
         int64_t portTicks = 0, solveTicks = 0;
