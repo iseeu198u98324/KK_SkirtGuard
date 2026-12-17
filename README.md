@@ -4,9 +4,9 @@
 
 ### [Download version 0.6.0](https://github.com/iseeu198u98324/KK_SkirtGuard/releases/download/v0.6.0/KK_SkirtGuard-0.6.0.zip)
 
-[![The same dance with SkirtGuard off and on](media/preview.gif)](https://github.com/iseeu198u98324/KK_SkirtGuard/releases/download/v0.6.0/KK_SkirtGuard_showcase_1080p.mp4)
+![The same dance with SkirtGuard off and on](media/preview.gif)
 
-Same dance, same moment. Only the plugin was switched. Full video: [1080p](https://github.com/iseeu198u98324/KK_SkirtGuard/releases/download/v0.6.0/KK_SkirtGuard_showcase_1080p.mp4) or [4K](https://github.com/iseeu198u98324/KK_SkirtGuard/releases/download/v0.6.0/KK_SkirtGuard_showcase_4K.mp4).
+Same dance, same moment. Only the plugin was switched.
 
 ## Before and after
 
@@ -118,6 +118,10 @@ For one character wearing a skirt and a jacket, the whole plugin took about 3.5-
 - KK_Colliders: its freeze on standard chain 0 is relaxed only while SkirtGuard integrates the skirt, and its stored setting is restored right after.
 - While **Stop clipping** is on, the skirt is drawn from a private copy of its mesh. The original comes back when the setting, the plugin or the outfit changes. Plugins that rebuild clothing meshes while the game runs have not been tested with it.
 - SkirtGuard uses its own private leg proxies and does not add colliders to other plugins' lists.
+
+## Source code
+
+The full source is in [src](src). To build the plugin yourself, see [BUILDING.md](BUILDING.md).
 
 ## License
 
