@@ -302,7 +302,14 @@ namespace SkirtGuard
                     if (!string.IsNullOrEmpty(dir))
                         candidate = Path.Combine(dir, "SkirtGuardNative.dll");
                 }
-#if !COM3D2
+#if KKS
+                if (string.IsNullOrEmpty(candidate) || !File.Exists(candidate))
+                {
+                    string gamePlugins = Path.Combine(BepInEx.Paths.PluginPath, "KKS_SkirtGuard");
+                    string p2 = Path.Combine(gamePlugins, "SkirtGuardNative.dll");
+                    if (File.Exists(p2)) candidate = p2;
+                }
+#elif !COM3D2
                 if (string.IsNullOrEmpty(candidate) || !File.Exists(candidate))
                 {
                     string gamePlugins = Path.Combine(BepInEx.Paths.PluginPath, "KK_SkirtGuard");

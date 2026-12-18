@@ -1,8 +1,11 @@
 # KK SkirtGuard
 
-**Stops skirts from clipping through the legs in Koikatsu, the character maker and CharaStudio.**
+**Stops skirts from clipping through the legs in Koikatsu, Koikatsu Sunshine, the character maker and CharaStudio.**
 
-### [Download version 0.7.1](https://github.com/iseeu198u98324/KK_SkirtGuard/releases/download/v0.7.1/KK_SkirtGuard-0.7.1.zip)
+### Downloads (v0.7.1)
+
+- **Koikatsu:** [KK_SkirtGuard-0.7.1.zip](https://github.com/iseeu198u98324/KK_SkirtGuard/releases/download/v0.7.1/KK_SkirtGuard-0.7.1.zip)
+- **Koikatsu Sunshine:** [KKS_SkirtGuard-0.7.1.zip](https://github.com/iseeu198u98324/KK_SkirtGuard/releases/download/v0.7.1/KKS_SkirtGuard-0.7.1.zip)
 
 ![The same dance with SkirtGuard off and on](media/preview.gif)
 
@@ -24,19 +27,18 @@ It works in two steps. First it moves the skirt bones out of the legs. Then it p
 
 ## Requirements
 
-- Koikatsu (original, Unity 5.6).
-- BepInEx 5.
-- KKAPI and ExtensibleSaveFormat (both in the usual HF Patch / BepisPlugins set).
+- **Koikatsu** (original, Unity 5.6) with BepInEx 5, KKAPI and ExtensibleSaveFormat, **or**
+- **Koikatsu Sunshine** (Unity 2019.4, including CharaStudio and VR) with BepInEx 5, KKSAPI and KKS_ExtensibleSaveFormat.
 - Clothing that uses DynamicBone or DynamicBone_Ver01 for its skirt physics.
 
 ## Install
 
 1. Close the game and Studio.
-2. Download the ZIP from [Releases](https://github.com/iseeu198u98324/KK_SkirtGuard/releases) and copy its `BepInEx` folder into your Koikatsu folder.
-   Both `KK_SkirtGuard.dll` and `SkirtGuardNative.dll` (the optional x64 AVX2 cloth accelerator; keep them together — if missing or if the CPU lacks AVX2, the plugin falls back to C#) go into `BepInEx/plugins/KK_SkirtGuard/`.
+2. Download the matching ZIP from [Releases](https://github.com/iseeu198u98324/KK_SkirtGuard/releases) (`KK_SkirtGuard-0.7.1.zip` for Koikatsu, `KKS_SkirtGuard-0.7.1.zip` for Koikatsu Sunshine) and copy its `BepInEx` folder into your game folder.
+   Keep `KK_SkirtGuard.dll` / `KKS_SkirtGuard.dll` and `SkirtGuardNative.dll` (the optional x64 AVX2 cloth accelerator; if missing or if the CPU lacks AVX2, the plugin falls back to C#) together inside `BepInEx/plugins/KK_SkirtGuard/` or `BepInEx/plugins/KKS_SkirtGuard/`.
 3. Start the game or Studio.
 
-To remove it, close the game and delete `BepInEx/plugins/KK_SkirtGuard`. The game's own skirt physics then runs as before. The plugin does not change any body collider lists.
+To remove it, close the game and delete `BepInEx/plugins/KK_SkirtGuard` (or `BepInEx/plugins/KKS_SkirtGuard`). The game's own skirt physics then runs as before. The plugin does not change any body collider lists.
 
 ## Controls
 
@@ -124,7 +126,8 @@ On heavy long skirts, 0.7.0 runs faster than with the plugin off because it repl
 
 ## Compatibility notes
 
-- KK_Colliders: its freeze on standard chain 0 is relaxed only while SkirtGuard integrates the skirt, and its stored setting is restored right after.
+- `KK_Colliders` / `KKS_Colliders`: its freeze on standard chain 0 is relaxed only while SkirtGuard integrates the skirt, and its stored setting is restored right after.
+- Koikatsu Sunshine shares the same plugin GUID (`hkk.koikatsu.skirtguard`) as Koikatsu, so KK character cards and coordinates imported into KKS keep their saved SkirtGuard settings.
 - While **Stop clipping** is on, the skirt is drawn from a private copy of its mesh. The original comes back when the setting, the plugin or the outfit changes. Plugins that rebuild clothing meshes while the game runs have not been tested with it.
 - SkirtGuard uses its own private leg proxies and does not add colliders to other plugins' lists.
 

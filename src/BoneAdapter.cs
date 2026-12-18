@@ -71,7 +71,7 @@ namespace SkirtGuard
                 Radius = Access.Get<float>(p, "m_Radius"), SetPosition = Access.Set<Vector3>(p, "m_Position"),
                 Damping = Access.Get<float>(p, "m_Damping"), Elasticity = Access.Get<float>(p, "m_Elasticity"),
                 Stiffness = Access.Get<float>(p, "m_Stiffness"), Inert = Access.Get<float>(p, "m_Inert"),
-                Gravity = Access.Get<Vector3>(type, "m_Gravity"), Force = Access.Get<Vector3>(type, "m_Force"), LocalGravity = Access.Get<Vector3>(type, "m_LocalGravity"),
+                Gravity = Access.Get<Vector3>(type, "m_Gravity"), Force = Access.Get<Vector3>(type, "m_Force"),
                 SetPrevious = Access.Set<Vector3>(p, "m_PrevPosition"), SetInitialRotation = Access.Set<Quaternion>(p, "m_InitLocalRotation"),
                 Late = Access.Call(type, "LateUpdate"),
                 Apply = Access.Call(type, "ApplyParticlesToTransforms"), Reset = Access.Call(type, "ResetParticlesPosition"),
@@ -84,7 +84,7 @@ namespace SkirtGuard
                 SetObjectPrevPosition = Access.Set<Vector3>(type, "m_ObjectPrevPosition"),
                 Integrate = Access.Call(type, "UpdateParticles1"), Constrain = Access.Call(type, "UpdateParticles2")
             };
-            if (type == typeof(DynamicBone)) { a.DistantDisabled = Access.Get<bool>(type, "m_DistantDisabled"); a.CheckDistance = Access.Call(type, "CheckDistance"); }
+            if (type == typeof(DynamicBone)) { a.LocalGravity = Access.Get<Vector3>(type, "m_LocalGravity"); a.DistantDisabled = Access.Get<bool>(type, "m_DistantDisabled"); a.CheckDistance = Access.Call(type, "CheckDistance"); }
             Cache.Add(type, a); return a;
         }
     }

@@ -11,10 +11,18 @@ using UnityEngine;
 
 namespace SkirtGuard
 {
+#if KKS
+    [BepInPlugin(Guid, "KKS SkirtGuard", Version)]
+    [BepInDependency("marco.kkapi")]
+    [BepInProcess("KoikatsuSunshine.exe")]
+    [BepInProcess("KoikatsuSunshine_VR.exe")]
+    [BepInProcess("CharaStudio.exe")]
+#else
     [BepInPlugin(Guid, "KK SkirtGuard", Version)]
     [BepInDependency("marco.kkapi")]
     [BepInProcess("Koikatu.exe")]
     [BepInProcess("CharaStudio.exe")]
+#endif
     [DefaultExecutionOrder(30000)]
     public sealed class Plugin : BaseUnityPlugin
     {
@@ -69,7 +77,11 @@ namespace SkirtGuard
             CharacterApi.RegisterExtraBehaviour<GuardController>(Guid);
             panel = new ControlPanel();
             EnabledSetting.SettingChanged += OnEnableChanged;
+#if KKS
+            Logger.LogInfo("KKS SkirtGuard " + Version + " loaded (" + (nativeOk ? NativeAccel.ThreadCount + " native AVX2 ClothPass threads, " + (workers + 1) + " exact C# solver threads" : (workers + 1) + " C# threads, native off: " + NativeAccel.LoadError) + "). Ctrl+P opens skirt controls.");
+#else
             Logger.LogInfo("SkirtGuard " + Version + " loaded (" + (nativeOk ? NativeAccel.ThreadCount + " native AVX2 ClothPass threads, " + (workers + 1) + " exact C# solver threads" : (workers + 1) + " C# threads, native off: " + NativeAccel.LoadError) + "). Ctrl+P opens skirt controls.");
+#endif
         }
         void Patch(Type type)
         {
@@ -223,7 +235,11 @@ namespace SkirtGuard
         public static void LoadForDevelopment()
         {
             if (Instance != null) return;
+#if KKS
+            GameObject host = new GameObject("KKS SkirtGuard"); UnityEngine.Object.DontDestroyOnLoad(host); host.AddComponent<Plugin>();
+#else
             GameObject host = new GameObject("KK SkirtGuard"); UnityEngine.Object.DontDestroyOnLoad(host); host.AddComponent<Plugin>();
+#endif
             CharacterApi.ControllerRegistration registration = CharacterApi.GetRegisteredBehaviour(typeof(GuardController));
             MethodInfo create = typeof(CharacterApi.ControllerRegistration).GetMethod("CreateInstance", BindingFlags.NonPublic | BindingFlags.Instance);
             foreach (ChaControl cc in UnityEngine.Object.FindObjectsOfType(typeof(ChaControl)))
