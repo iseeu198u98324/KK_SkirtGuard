@@ -112,6 +112,7 @@ namespace SkirtGuard
         public readonly GameObject Owner;
         public readonly string Key;
         public readonly bool Standard;
+        readonly bool isSkirtFrontZero;
         public int Order;
         public object[] Particles;
         public Transform[] Transforms;
@@ -153,6 +154,8 @@ namespace SkirtGuard
             Component = component; ComponentTransform = component.transform; Owner = owner; Key = key; Standard = standard; Order = order;
             LastFrame=Time.frameCount;
             Accessor = BoneAccess.For(component.GetType()); Root = Accessor.Root(component);
+            int nameOrder;
+            isSkirtFrontZero = Standard && Root != null && Core.SkirtName.TryOrder(Root.name, out nameOrder) && nameOrder == 0;
             IList particles = Accessor.Particles(component);
             Particles = new object[particles.Count]; Transforms = new Transform[particles.Count]; Parents = new int[particles.Count];
             refMatrices = new Matrix4x4[particles.Count]; refPositions = new Vector3[particles.Count]; livePositions = new Vector3[particles.Count]; cachedLocalScales = new Vector3[particles.Count]; directParent = new bool[particles.Count];
@@ -291,7 +294,7 @@ namespace SkirtGuard
             if (bone != null)
             {
                 DynamicBone.FreezeAxis saved = bone.m_FreezeAxis;
-                bool releaseAxis = Order == 0 && saved == DynamicBone.FreezeAxis.X && HasKKColliders;
+                bool releaseAxis = isSkirtFrontZero && saved == DynamicBone.FreezeAxis.X && HasKKColliders;
                 cachedFreeze = releaseAxis ? DynamicBone.FreezeAxis.None : saved;
                 cachedStepForce = StepForceCached(bone);
                 CacheBodyColliders(bone, colliderCache, colliderTransforms);
@@ -357,9 +360,21 @@ namespace SkirtGuard
             }
             return Convert.ToV((gravity + Accessor.Force(Component)) * cachedObjectScale);
         }
+        internal static bool IsPluginLegCollider(DynamicBoneCollider dc)
+        {
+            if (dc == null) return false;
+            string name = dc.name;
+            if (string.IsNullOrEmpty(name)) return false;
+            if (!name.StartsWith("KK_Colliders_", StringComparison.OrdinalIgnoreCase)
+                && !name.StartsWith("KKS_Colliders_", StringComparison.OrdinalIgnoreCase))
+                return false;
+            string lower = name.ToLowerInvariant();
+            return lower.Contains("thigh") || lower.Contains("leg") || lower.Contains("siri") || lower.Contains("waist");
+        }
         internal static CachedCollider SampleDynamicCollider(DynamicBoneCollider dc, Dictionary<DynamicBoneCollider, Transform> colliderTransforms)
         {
             CachedCollider entry = new CachedCollider();
+            if (IsPluginLegCollider(dc)) return entry;
             if (dc.isActiveAndEnabled) entry.State = 2;
             else if (dc.enabled) entry.State = 1;
             else return entry;
@@ -656,7 +671,7 @@ namespace SkirtGuard
             for (int i = 0; i < Particles.Length; i++) heldLocal[i] = held != null && Offset + i < held.Length && held[Offset + i];
             DynamicBone bone = Component as DynamicBone;
             DynamicBone.FreezeAxis saved = bone != null ? bone.m_FreezeAxis : DynamicBone.FreezeAxis.None;
-            bool releaseAxis = Order == 0 && saved == DynamicBone.FreezeAxis.X && HasKKColliders;
+            bool releaseAxis = isSkirtFrontZero && saved == DynamicBone.FreezeAxis.X && HasKKColliders;
             ResetTransformsForApply();
             bool port = Portable && (Coordinator.UsePort || Coordinator.ShadowPort);
             if (port) { loadedMove = Convert.ToV(Accessor.ObjectMove(Component)); LoadChain(releaseAxis ? DynamicBone.FreezeAxis.None : saved, rest, draped); }
@@ -717,12 +732,12 @@ namespace SkirtGuard
             List<DynamicBoneCollider> list = bone.m_Colliders;
 #endif
             int count = 0;
-            if (list != null) foreach (DynamicBoneCollider dc in list) if (dc != null && dc.enabled) count++;
+            if (list != null) foreach (DynamicBoneCollider dc in list) if (dc != null && dc.enabled && !IsPluginLegCollider(dc)) count++;
             if (bodyColliders.Length != count) bodyColliders = new BodyCollider[count];
             int n = 0;
             if (list != null) foreach (DynamicBoneCollider dc in list)
             {
-                if (dc == null || !dc.enabled) continue;
+                if (dc == null || !dc.enabled || IsPluginLegCollider(dc)) continue;
                 BodyCollider bc;
 #if COM3D2
                 float radius = dc.m_Radius * Mathf.Abs(dc.transform.lossyScale.x);

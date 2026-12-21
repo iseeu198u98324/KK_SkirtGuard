@@ -81,11 +81,12 @@ namespace SkirtGuard
                 SkinnedMeshRenderer renderer=skin.Renderer;
                 if(renderer==null || !renderer.enabled || !renderer.gameObject.activeInHierarchy)continue;
                 renderer.BakeMesh(skin.Baked);skin.Baked.GetVertices(skin.Vertices);
+                Vector3 rPos=renderer.transform.position;Quaternion rRot=renderer.transform.rotation;
                 for(int i=0;i<skin.Indices.Length;i++)
                 {
                     int v=skin.Indices[i];if(v>=skin.Vertices.Count)continue;
                     int owner=skin.Owners[v];if(owner<0||owner>=nodes.Length||nodes[owner].InverseMass<=0)continue;
-                    V3 point=Convert.ToV(renderer.transform.TransformPoint(skin.Vertices[v]));
+                    V3 point=Convert.ToV(rPos+rRot*skin.Vertices[v]);
                     for(int c=0;c<caps.Length;c++)
                     {
                         Capsule cap=caps[c];if(cap.Radius<=0)continue;

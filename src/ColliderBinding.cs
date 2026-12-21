@@ -76,7 +76,7 @@ namespace SkirtGuard
                 if (colliders == null) continue;
                 foreach (DynamicBoneCollider c in colliders)
                 {
-                    if (c == null || c.m_Bound != DynamicBoneCollider.Bound.Outside || !seen.Add(c.GetInstanceID())) continue;
+                    if (c == null || c.m_Bound != DynamicBoneCollider.Bound.Outside || BoneAdapter.IsPluginLegCollider(c) || !seen.Add(c.GetInstanceID())) continue;
                     string name = c.name.ToLowerInvariant();
                     if (name.Contains("thigh") || name.Contains("leg") || name.Contains("siri") || name.Contains("waist") || name.Contains("berry"))
                         result.Add(new ColliderBinding { Native = c });
@@ -120,6 +120,7 @@ namespace SkirtGuard
                     BoneWeight[] weights = renderer.sharedMesh.boneWeights; Transform[] skinBones = renderer.bones;
                     if (weights.Length == 0) continue;
                     baked = new Mesh(); renderer.BakeMesh(baked); Vector3[] vertices = baked.vertices;
+                    Vector3 rPos = renderer.transform.position; Quaternion rRot = renderer.transform.rotation;
                     for (int i = 0; i < vertices.Length && i < weights.Length; i++)
                     {
                         BoneWeight w = weights[i]; int index = w.boneIndex0; float largest = w.weight0;
@@ -129,7 +130,7 @@ namespace SkirtGuard
                         if (largest < 0.3f || index < 0 || index >= skinBones.Length || skinBones[index] == null) continue;
                         string name = skinBones[index].name;
                         if (!name.Contains(part) || !name.EndsWith("_" + side, StringComparison.Ordinal)) continue;
-                        V3 p = Convert.ToV(renderer.transform.TransformPoint(vertices[i]));
+                        V3 p = Convert.ToV(rPos + rRot * vertices[i]);
                         if(p.Finite)surface.Add(p);
                     }
                     if (surface.Count > 12) break;

@@ -2,10 +2,10 @@
 
 **Stops skirts from clipping through the legs in Koikatsu, Koikatsu Sunshine, the character maker and CharaStudio.**
 
-### Downloads (v0.7.1)
+### Downloads (v0.7.2)
 
-- **Koikatsu:** [KK_SkirtGuard-0.7.1.zip](https://github.com/iseeu198u98324/KK_SkirtGuard/releases/download/v0.7.1/KK_SkirtGuard-0.7.1.zip)
-- **Koikatsu Sunshine:** [KKS_SkirtGuard-0.7.1.zip](https://github.com/iseeu198u98324/KK_SkirtGuard/releases/download/v0.7.1/KKS_SkirtGuard-0.7.1.zip)
+- **Koikatsu:** [KK_SkirtGuard-0.7.2.zip](https://github.com/iseeu198u98324/KK_SkirtGuard/releases/download/v0.7.2/KK_SkirtGuard-0.7.2.zip)
+- **Koikatsu Sunshine:** [KKS_SkirtGuard-0.7.2.zip](https://github.com/iseeu198u98324/KK_SkirtGuard/releases/download/v0.7.2/KKS_SkirtGuard-0.7.2.zip)
 
 ![The same dance with SkirtGuard off and on](media/preview.gif)
 
@@ -34,7 +34,7 @@ It works in two steps. First it moves the skirt bones out of the legs. Then it p
 ## Install
 
 1. Close the game and Studio.
-2. Download the matching ZIP from [Releases](https://github.com/iseeu198u98324/KK_SkirtGuard/releases) (`KK_SkirtGuard-0.7.1.zip` for Koikatsu, `KKS_SkirtGuard-0.7.1.zip` for Koikatsu Sunshine) and copy its `BepInEx` folder into your game folder.
+2. Download the matching ZIP from [Releases](https://github.com/iseeu198u98324/KK_SkirtGuard/releases) (`KK_SkirtGuard-0.7.2.zip` for Koikatsu, `KKS_SkirtGuard-0.7.2.zip` for Koikatsu Sunshine) and copy its `BepInEx` folder into your game folder.
    Keep `KK_SkirtGuard.dll` / `KKS_SkirtGuard.dll` and `SkirtGuardNative.dll` (the optional x64 AVX2 cloth accelerator; if missing or if the CPU lacks AVX2, the plugin falls back to C#) together inside `BepInEx/plugins/KK_SkirtGuard/` or `BepInEx/plugins/KKS_SkirtGuard/`.
 3. Start the game or Studio.
 

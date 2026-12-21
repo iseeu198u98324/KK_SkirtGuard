@@ -49,6 +49,17 @@ namespace SkirtGuard
         int profileSlot = -1;
         Vector3 boundScale;
         Transform selfTransform;
+        GameObject scaleWatchOwner;
+        Transform[] scaleWatchBones;
+        static readonly string[] ScaleWatchNames = new[]
+        {
+            "cf_s_waist02",
+            "cf_s_thigh01_L", "cf_s_thigh01_R",
+            "cf_s_thigh02_L", "cf_s_thigh02_R",
+            "cf_s_leg01_L", "cf_s_leg01_R",
+            "cf_j_thigh00_L", "cf_j_thigh00_R",
+            "cf_j_leg01_L", "cf_j_leg01_R"
+        };
         Studio.OCIChar studioCharacter;
         bool wasFk;
         public int GarmentCount { get { return Garments.Count; } }
@@ -220,6 +231,31 @@ namespace SkirtGuard
                 if(colliders!=null)foreach(DynamicBoneCollider collider in colliders)
                     unchecked { hash=hash*31+(collider==null?0:collider.GetInstanceID()); hash=hash*31+(collider!=null && collider.isActiveAndEnabled?1:0); }
             }
+            if (ChaControl.objBodyBone != null)
+            {
+                if (scaleWatchBones == null || scaleWatchOwner != ChaControl.objBodyBone)
+                {
+                    scaleWatchOwner = ChaControl.objBodyBone;
+                    scaleWatchBones = new Transform[ScaleWatchNames.Length];
+                    foreach (Transform t in ChaControl.objBodyBone.GetComponentsInChildren<Transform>(true))
+                    {
+                        for (int i = 0; i < ScaleWatchNames.Length; i++)
+                            if (scaleWatchBones[i] == null && t.name == ScaleWatchNames[i]) scaleWatchBones[i] = t;
+                    }
+                }
+                for (int i = 0; i < scaleWatchBones.Length; i++)
+                {
+                    Transform t = scaleWatchBones[i];
+                    if (t == null) continue;
+                    Vector3 s = t.localScale;
+                    unchecked
+                    {
+                        hash = hash * 31 + Mathf.RoundToInt(s.x * 50f);
+                        hash = hash * 31 + Mathf.RoundToInt(s.y * 50f);
+                        hash = hash * 31 + Mathf.RoundToInt(s.z * 50f);
+                    }
+                }
+            }
             return hash;
         }
         readonly List<DynamicBone> scanDb = new List<DynamicBone>();
@@ -320,7 +356,7 @@ namespace SkirtGuard
                 if(hips!=null)
                 {
                     pelvisOrigin=hips.position;
-                    Vector3 up=hips.TransformDirection(PelvisUp(hips));
+                    Vector3 up=PelvisUpWorld(hips);
                     // Any axis square to that one will do: the tests below measure a
                     // height along it and angular gaps around it, and both are the
                     // same whichever way the ring is rotated. Pick whichever of the
@@ -421,17 +457,36 @@ namespace SkirtGuard
         // character object instead reverses the moment she goes upside down, and
         // a skirt that is not descending is not a skirt: the whole garment
         // un-enrolls halfway through a routine.
-        static Vector3 PelvisUp(Transform hips)
+        static Vector3 PelvisUpWorld(Transform hips)
         {
-            foreach(Transform child in hips)
+            Transform spineUp=null,waistDown=null;
+            foreach(Transform t in hips.GetComponentsInChildren<Transform>(true))
             {
-                string name=child.name.ToLowerInvariant();
-                if(name.IndexOf("spine",StringComparison.Ordinal)<0 && name.IndexOf("waist",StringComparison.Ordinal)<0)continue;
-                // Bone translation is fixed by the rig; only rotation is animated.
-                if(child.localPosition.sqrMagnitude>1e-8f)return child.localPosition.normalized;
+                if(t==hips)continue;
+                string name=t.name;
+                if(spineUp==null && (string.Equals(name,"cf_j_spine02",StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(name,"cf_j_spine03",StringComparison.OrdinalIgnoreCase)))
+                    spineUp=t;
+                else if(waistDown==null && string.Equals(name,"cf_j_waist02",StringComparison.OrdinalIgnoreCase))
+                    waistDown=t;
+                if(spineUp!=null && waistDown!=null)break;
             }
-            // cf_j_hips points its own +Y at the floor.
-            return Vector3.down;
+            if(spineUp!=null && waistDown!=null)
+            {
+                Vector3 v=spineUp.position-waistDown.position;
+                if(v.sqrMagnitude>1e-4f)return v.normalized;
+            }
+            if(spineUp!=null)
+            {
+                Vector3 v=spineUp.position-hips.position;
+                if(v.sqrMagnitude>1e-4f)return v.normalized;
+            }
+            if(waistDown!=null)
+            {
+                Vector3 v=hips.position-waistDown.position;
+                if(v.sqrMagnitude>1e-4f)return v.normalized;
+            }
+            return hips.up;
         }
         static Vector3 Square(Vector3 axis,Vector3 up)
         {

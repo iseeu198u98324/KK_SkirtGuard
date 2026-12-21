@@ -107,6 +107,9 @@ namespace SkirtGuard
         SkinnedMeshRenderer body; Mesh bodyMesh; Transform[] bodyBones; Matrix4x4[] bodyBind, bodySkin; bool[] bodyUsed;
         int[] bodyUsedIndices = new int[0];
         int bodyCount, pelvis = -1;
+        float bodyCx, bodyCy, bodyCz, bodyBindMinV, bodyBindMaxV, bodyBindMaxRSq;
+        readonly Dictionary<Transform, int> bodyBoneIndex = new Dictionary<Transform, int>();
+        readonly Dictionary<string, int> bodyNameIndex = new Dictionary<string, int>();
         int[] bb; byte[] bodyWCount; float[] bodyFlat, bw, bx, by, bz, bnx, bny, bnz, wx, wy, wz, wnx, wny, wnz;
         float hip00, hip01, hip02, hip10, hip11, hip12, hip20, hip21, hip22;
         internal float frameMargin, frameKeep, frameMost, frameInsideThreshSq;
@@ -198,9 +201,10 @@ namespace SkirtGuard
             bodyRest = v;
 #endif
             bool[] leg = new bool[bodyBind.Length];
-            Dictionary<string, int> index = new Dictionary<string, int>();
+            bodyBoneIndex.Clear(); bodyNameIndex.Clear();
+            Dictionary<string, int> index = bodyNameIndex;
             for (int i = 0; i < leg.Length && i < bodyBones.Length; i++)
-                if (bodyBones[i] != null) { leg[i] = IsLeg(bodyBones[i].name); index[bodyBones[i].name] = i; }
+                if (bodyBones[i] != null) { leg[i] = IsLeg(bodyBones[i].name); index[bodyBones[i].name] = i; bodyBoneIndex[bodyBones[i]] = i; }
             for (int i = 0; i < leg.Length && i < bodyBones.Length; i++) if (bodyBones[i] != null && (bodyBones[i].name.Contains("Vagina") || bodyBones[i].name.Contains("_ana"))) leg[i] = false;
             Dictionary<Vector3, int> seen = new Dictionary<Vector3, int>();
             List<int> keep = new List<int>(); List<Vector3> normal = new List<Vector3>();
@@ -231,6 +235,31 @@ namespace SkirtGuard
 #endif
             if (pelvis < 0) pelvis = bb[0];
             bodyUsed[pelvis] = true;
+            if (pelvis >= 0 && pelvis < bodyBind.Length && Mathf.Abs(bodyBind[pelvis].determinant) > 1e-6f)
+            {
+                Vector3 pc = bodyBind[pelvis].inverse.MultiplyPoint3x4(Vector3.zero);
+                bodyCx = pc.x; bodyCy = pc.y; bodyCz = pc.z;
+            }
+            else if (bodyCount > 0)
+            {
+                float sx = 0f, sy = 0f, sz = 0f;
+                for (int k = 0; k < bodyCount; k++) { sx += bx[k]; sy += by[k]; sz += bz[k]; }
+                float inv = 1f / bodyCount;
+                bodyCx = sx * inv; bodyCy = sy * inv; bodyCz = sz * inv;
+            }
+            bodyBindMinV = 1e9f; bodyBindMaxV = -1e9f; bodyBindMaxRSq = 0f;
+            for (int k = 0; k < bodyCount; k++)
+            {
+#if COM3D2
+                float bv = bz[k], dx = bx[k] - bodyCx, dz = by[k] - bodyCy;
+#else
+                float bv = by[k], dx = bx[k] - bodyCx, dz = bz[k] - bodyCz;
+#endif
+                if (bv < bodyBindMinV) bodyBindMinV = bv;
+                if (bv > bodyBindMaxV) bodyBindMaxV = bv;
+                float rSq = dx * dx + dz * dz;
+                if (rSq > bodyBindMaxRSq) bodyBindMaxRSq = rSq;
+            }
             foreach (string side in new[] { "L", "R" })
             {
 #if COM3D2
@@ -297,13 +326,28 @@ namespace SkirtGuard
             c.Skin = new float[c.Bind.Length * 12];
             bool[] own = new bool[c.Bind.Length];
             for (int i = 0; i < own.Length && i < c.Bones.Length; i++) own[i] = c.Bones[i] != null && skirt.Contains(c.Bones[i]);
+            Matrix4x4 clothToBody;
+            bool hasClothToBody = TryClothToBody(c, out clothToBody);
             Dictionary<Vector3, int> seen = new Dictionary<Vector3, int>(); List<int> first = new List<int>();
             for (int i = 0; i < v.Length; i++)
             {
                 float s = (own[w[i].boneIndex0] ? w[i].weight0 : 0) + (own[w[i].boneIndex1] ? w[i].weight1 : 0) + (own[w[i].boneIndex2] ? w[i].weight2 : 0) + (own[w[i].boneIndex3] ? w[i].weight3 : 0);
                 if (s < .02f) { c.PointOf[i] = -1; continue; }
                 int at;
-                if (!seen.TryGetValue(v[i], out at)) { at = first.Count; seen.Add(v[i], at); first.Add(i); }
+                if (!seen.TryGetValue(v[i], out at))
+                {
+                    if (hasClothToBody && IsBuriedInBodyBind(clothToBody.MultiplyPoint3x4(v[i])))
+                    {
+                        at = -1;
+                        seen.Add(v[i], -1);
+                    }
+                    else
+                    {
+                        at = first.Count;
+                        seen.Add(v[i], at);
+                        first.Add(i);
+                    }
+                }
                 c.PointOf[i] = at;
             }
             int n = c.Count = first.Count;
@@ -316,18 +360,31 @@ namespace SkirtGuard
             c.Hx = new float[n]; c.Hy = new float[n]; c.Hz = new float[n]; c.Sx = new float[n]; c.Sy = new float[n]; c.Sz = new float[n]; c.High = new float[n]; c.Wrap = new int[n]; c.Held = new bool[n]; c.Round = new bool[n];
             c.LastPushX = new float[n]; c.LastPushY = new float[n]; c.LastPushZ = new float[n]; c.LastHit = new bool[n];
             c.LastMidX = new float[n]; c.LastMidY = new float[n]; c.LastMidZ = new float[n]; c.PtChanged = new bool[n]; c.MidTouchStamp = new int[n];
+            float cx = bodyCx, cy = bodyCy, cz = bodyCz;
+            if (!hasClothToBody)
+            {
+                float mx = 0f, my = 0f, mz = 0f;
+                for (int k = 0; k < n; k++) { Vector3 p = v[first[k]]; mx += p.x; my += p.y; mz += p.z; }
+                mx /= n; my /= n; mz /= n;
 #if COM3D2
-            float cz = 0; for (int k = 0; k < n; k++) cz += v[first[k]].y; cz /= n;
+                float dx = mx - bodyCx, dy = my - bodyCy;
+                if (dx * dx + dy * dy > 0.25f) { cx = mx; cy = my; }
 #else
-            float cz = 0; for (int k = 0; k < n; k++) cz += v[first[k]].z; cz /= n;
+                float dx = mx - bodyCx, dz = mz - bodyCz;
+                if (dx * dx + dz * dz > 0.25f) { cx = mx; cz = mz; }
 #endif
+            }
+            float[] bpx = new float[n], bpy = new float[n], bpz = new float[n];
             bool[] usedBone = new bool[c.Bind.Length];
             for (int k = 0; k < n; k++)
             {
+                Vector3 p = v[first[k]];
+                Vector3 pb = hasClothToBody ? clothToBody.MultiplyPoint3x4(p) : p;
+                bpx[k] = pb.x; bpy[k] = pb.y; bpz[k] = pb.z;
 #if COM3D2
-                Vector3 p = v[first[k]], o = new Vector3(p.x, p.y - cz, 0).normalized;
+                Vector3 o = new Vector3(pb.x - cx, pb.y - cy, 0f).normalized;
 #else
-                Vector3 p = v[first[k]], o = new Vector3(p.x, 0, p.z - cz).normalized;
+                Vector3 o = new Vector3(pb.x - cx, 0f, pb.z - cz).normalized;
 #endif
                 c.Rx[k] = p.x; c.Ry[k] = p.y; c.Rz[k] = p.z; c.Ox[k] = o.x; c.Oy[k] = o.y; c.Oz[k] = o.z;
                 Weights(w[first[k]], c.B, c.W, c.WCount, k);
@@ -336,7 +393,7 @@ namespace SkirtGuard
             List<int> usedBones = new List<int>();
             for (int i = 0; i < usedBone.Length && i < c.Bones.Length; i++) if (usedBone[i] && c.Bones[i] != null) usedBones.Add(i);
             c.UsedBones = usedBones.ToArray();
-            Layers(c, cz); int[] tri = mesh.triangles; Neighbours(c, tri); Middles(c, tri);
+            Layers(c, bpx, bpy, bpz, cx, cy, cz); int[] tri = mesh.triangles; Neighbours(c, tri); Middles(c, tri);
             c.Copy = UnityEngine.Object.Instantiate(mesh); c.Copy.name = mesh.name + " (SkirtGuard)"; c.Copy.MarkDynamic();
             if (nativeBody != IntPtr.Zero)
             {
@@ -357,17 +414,82 @@ namespace SkirtGuard
             r.sharedMesh = c.Copy; cloths.Add(c); Source[c.Copy] = mesh;
         }
 
-        static void Layers(Cloth c, float cz)
+        bool IsBuriedInBodyBind(Vector3 pb)
+        {
+            if (bodyCount == 0) return false;
+#if COM3D2
+            if (pb.z < bodyBindMinV || pb.z > bodyBindMaxV) return false;
+            float rx = pb.x - bodyCx, rz = pb.y - bodyCy;
+#else
+            if (pb.y < bodyBindMinV || pb.y > bodyBindMaxV) return false;
+            float rx = pb.x - bodyCx, rz = pb.z - bodyCz;
+#endif
+            if (rx * rx + rz * rz > bodyBindMaxRSq) return false;
+            bool q0 = false, q1 = false, q2 = false, q3 = false;
+            for (int b = 0; b < bodyCount; b++)
+            {
+#if COM3D2
+                if (Mathf.Abs(bz[b] - pb.z) > 0.035f) continue;
+                float dx = bx[b] - pb.x, dz = by[b] - pb.y;
+                float dot = dx * bnx[b] + dz * bny[b];
+#else
+                if (Mathf.Abs(by[b] - pb.y) > 0.035f) continue;
+                float dx = bx[b] - pb.x, dz = bz[b] - pb.z;
+                float dot = dx * bnx[b] + dz * bnz[b];
+#endif
+                if (dot <= 0f) continue;
+                if (!q0 && dx > 0.02f && Mathf.Abs(dz) < dx) q0 = true;
+                else if (!q1 && dx < -0.02f && Mathf.Abs(dz) < -dx) q1 = true;
+                else if (!q2 && dz > 0.02f && Mathf.Abs(dx) < dz) q2 = true;
+                else if (!q3 && dz < -0.02f && Mathf.Abs(dx) < -dz) q3 = true;
+                if (q0 && q1 && q2 && q3) return true;
+            }
+            return false;
+        }
+
+        bool TryClothToBody(Cloth c, out Matrix4x4 clothToBody)
+        {
+            clothToBody = Matrix4x4.identity;
+            if (bodyBind == null || c.Bones == null || c.Bind == null) return false;
+            int bestCi = -1, bestBi = -1, bestPrio = -1;
+            int count = c.Bones.Length < c.Bind.Length ? c.Bones.Length : c.Bind.Length;
+            for (int pass = 0; pass < 2 && bestCi < 0; pass++)
+            {
+                for (int ci = 0; ci < count; ci++)
+                {
+                    Transform tb = c.Bones[ci];
+                    if (tb == null) continue;
+                    int bi;
+                    bool found = pass == 0 ? bodyBoneIndex.TryGetValue(tb, out bi) : bodyNameIndex.TryGetValue(tb.name, out bi);
+                    if (!found || bi < 0 || bi >= bodyBind.Length) continue;
+                    if (Mathf.Abs(bodyBind[bi].determinant) <= 1e-6f) continue;
+                    int prio = 0;
+                    if (bi == pelvis) prio = 3;
+                    else
+                    {
+                        string bn = tb.name.ToLowerInvariant();
+                        if (bn.Contains("waist") || bn.Contains("hips") || bn.Contains("pelvis")) prio = 2;
+                        else if (bn.Contains("thigh") || bn.Contains("siri")) prio = 1;
+                    }
+                    if (prio > bestPrio) { bestPrio = prio; bestCi = ci; bestBi = bi; if (prio == 3) break; }
+                }
+            }
+            if (bestCi < 0) return false;
+            clothToBody = bodyBind[bestBi].inverse * c.Bind[bestCi];
+            return true;
+        }
+
+        static void Layers(Cloth c, float[] bpx, float[] bpy, float[] bpz, float cx, float cy, float cz)
         {
             Dictionary<long, float> inner = new Dictionary<long, float>(); long[] key = new long[c.Count]; float[] radius = new float[c.Count];
             for (int i = 0; i < c.Count; i++)
             {
 #if COM3D2
-                float x = c.Rx[i], z = c.Ry[i] - cz; radius[i] = Mathf.Sqrt(x * x + z * z);
-                key[i] = ((long)Mathf.FloorToInt((Mathf.Atan2(x, z) + Mathf.PI) * 8f) << 32) | (uint)(Mathf.FloorToInt(c.Rz[i] / .03f) + 100000);
+                float x = bpx[i] - cx, z = bpy[i] - cy; radius[i] = Mathf.Sqrt(x * x + z * z);
+                key[i] = ((long)Mathf.FloorToInt((Mathf.Atan2(x, z) + Mathf.PI) * 8f) << 32) | (uint)(Mathf.FloorToInt(bpz[i] / .03f) + 100000);
 #else
-                float x = c.Rx[i], z = c.Rz[i] - cz; radius[i] = Mathf.Sqrt(x * x + z * z);
-                key[i] = ((long)Mathf.FloorToInt((Mathf.Atan2(x, z) + Mathf.PI) * 8f) << 32) | (uint)(Mathf.FloorToInt(c.Ry[i] / .03f) + 100000);
+                float x = bpx[i] - cx, z = bpz[i] - cz; radius[i] = Mathf.Sqrt(x * x + z * z);
+                key[i] = ((long)Mathf.FloorToInt((Mathf.Atan2(x, z) + Mathf.PI) * 8f) << 32) | (uint)(Mathf.FloorToInt(bpy[i] / .03f) + 100000);
 #endif
                 float r; if (!inner.TryGetValue(key[i], out r) || radius[i] < r) inner[key[i]] = radius[i];
             }
